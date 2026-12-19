@@ -208,21 +208,7 @@ export class ScanController {
   }
 
   summary(session: ScanSession | null = this.current): ControllerSummary | null {
-    if (!session) {
-      return null;
-    }
-    const hasBackend = session.backendScanId !== null;
-    return {
-      backendFilesFound: hasBackend ? session.backendFilesFound : null,
-      backendFilesIngested: hasBackend ? session.backendFilesIngested : null,
-      backendFilesFailed: hasBackend ? session.backendFilesFailed : null,
-      locallyDiscovered: session.assets.length,
-      locallyFailed: session.localFailures.length,
-      locallySkipped: session.skipped.length,
-      batchesConfirmed: countConfirmedBatches(session),
-      batchesTotal: session.batches.length,
-      truncated: session.truncated,
-    };
+    return summarizeSession(session);
   }
 
   /* ------------------------------ full run ------------------------------ */

@@ -21,6 +21,7 @@ import type { MobileScan } from '@/services/api/types';
 import { discoverFolderFiles, pickScanFolder } from '@/services/scanner/deviceFiles';
 import {
   ScanController,
+  summarizeSession,
   type ClassifiedError,
   type ControllerSummary,
   type ScanApi,
@@ -374,7 +375,7 @@ export function useScanController(): UseScanControllerResult {
     phase,
     busy,
     notice,
-    summary: controllerRef.current?.summary(session) ?? null,
+    summary: summarizeSession(session),
     hydrated,
     enabled,
     start,
