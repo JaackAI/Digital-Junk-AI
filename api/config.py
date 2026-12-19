@@ -1,0 +1,158 @@
+"""Runtime configuration for the JSON API.
+
+Environment variables (all optional):
+
+- ``DJ_BIND_HOST``            bind address, default ``127.0.0.1``
+- ``DJ_BIND_PORT``            port, default ``8000``
+- ``DJ_DEBUG``                ``true``/``false``, default ``false``
+- ``DJ_API_TOKEN``            bearer token required for LAN access
+- ``DJ_AUTH_REQUIRED``        explicit override of the loopback/LAN rule
+- ``DJ_CORS_ORIGINS``         comma-separated allowlist
+- ``DJ_DATABASE_PATH``        SQLite path, default ``data/digital_junk_ai.db``
+- ``DJ_SERVER_TIME_ZONE``     optional IANA name (reported, never assumed)
+- ``DJ_MAX_UPLOAD_FILES``     mobile upload limit
+- ``DJ_MAX_BYTES_PER_FILE``   mobile upload limit
+- ``DJ_MAX_TOTAL_BYTES``      mobile upload limit
+
+Secrets are read into ``ApiConfig`` but must never be logged or serialised.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"})
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8000
+DEFAULT_DATABASE_PATH = "data/digital_junk_ai.db"
+
+DEFAULT_MAX_UPLOAD_FILES = 5_000
+DEFAULT_MAX_BYTES_PER_FILE = 100 * 1024 * 1024
+DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _env_bool(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        return default
+
+
+def is_loopback(host: str) -> bool:
+    """Return True for addresses that are only reachable from this machine."""
+
+    return host.strip().lower() in LOOPBACK_HOSTS
+
+
+@dataclass(frozen=True)
+class ApiConfig:
+    bind_host: str = DEFAULT_HOST
+    bind_port: int = DEFAULT_PORT
+    debug: bool = False
+    api_token: str | None = None
+    auth_required: bool = False
+    cors_origins: tuple[str, ...] = field(default_factory=tuple)
+    database_path: str = DEFAULT_DATABASE_PATH
+    configured_time_zone: str | None = None
+    max_upload_files: int = DEFAULT_MAX_UPLOAD_FILES
+    max_bytes_per_file: int = DEFAULT_MAX_BYTES_PER_FILE
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES
+
+    @property
+    def loopback(self) -> bool:
+        return is_loopback(self.bind_host)
+
+    @property
+    def bind_scope(self) -> str:
+        return "loopback" if self.loopback else "lan"
+
+    def public_dict(self) -> dict[str, object]:
+        """Non-secret view of the configuration, safe to expose."""
+
+        return {
+            "bindScope": self.bind_scope,
+            "debug": self.debug,
+            "authRequired": self.auth_required,
+            "configuredServerTimeZone": self.configured_time_zone,
+            "databasePath": self.database_path,
+            "uploadLimits": {
+                "maxFiles": self.max_upload_files,
+                "maxBytesPerFile": self.max_bytes_per_file,
+                "maxTotalBytes": self.max_total_bytes,
+            },
+        }
+
+    @classmethod
+    def from_env(cls) -> "ApiConfig":
+        host = (os.environ.get("DJ_BIND_HOST") or DEFAULT_HOST).strip() or DEFAULT_HOST
+        token = os.environ.get("DJ_API_TOKEN")
+        token = token.strip() if token and token.strip() else None
+
+        explicit_auth = os.environ.get("DJ_AUTH_REQUIRED")
+        if explicit_auth is not None and explicit_auth.strip() != "":
+            auth_required = _env_bool("DJ_AUTH_REQUIRED", False)
+        else:
+            # Fail closed: anything reachable off-device needs authentication.
+            auth_required = not is_loopback(host)
+
+        raw_origins = os.environ.get("DJ_CORS_ORIGINS", "")
+        origins = tuple(
+            origin.strip()
+            for origin in raw_origins.split(",")
+            if origin.strip()
+        )
+
+        return cls(
+            bind_host=host,
+            bind_port=_env_int("DJ_BIND_PORT", DEFAULT_PORT),
+            debug=_env_bool("DJ_DEBUG", False),
+            api_token=token,
+            auth_required=auth_required,
+            cors_origins=origins,
+            database_path=(
+                os.environ.get("DJ_DATABASE_PATH") or DEFAULT_DATABASE_PATH
+            ),
+            configured_time_zone=(
+                os.environ.get("DJ_SERVER_TIME_ZONE") or None
+            ),
+            max_upload_files=_env_int(
+                "DJ_MAX_UPLOAD_FILES", DEFAULT_MAX_UPLOAD_FILES
+            ),
+            max_bytes_per_file=_env_int(
+                "DJ_MAX_BYTES_PER_FILE", DEFAULT_MAX_BYTES_PER_FILE
+            ),
+            max_total_bytes=_env_int(
+                "DJ_MAX_TOTAL_BYTES", DEFAULT_MAX_TOTAL_BYTES
+            ),
+        )
+
+
+def validate_bind_safety(config: ApiConfig) -> None:
+    """Refuse to expose an unauthenticated API beyond loopback.
+
+    Called during application creation so a misconfigured server fails before
+    it starts listening.
+    """
+
+    if not config.loopback and not config.auth_required:
+        raise RuntimeError(
+            "Refusing to bind to a non-loopback address without authentication. "
+            "Set DJ_API_TOKEN and enable auth (default for LAN binds)."
+        )
+
+    if not config.loopback and not config.api_token:
+        raise RuntimeError(
+            "Refusing to expose the API on the LAN without DJ_API_TOKEN."
+        )

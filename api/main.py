@@ -1,0 +1,79 @@
+"""Application factory for the Digital Junk AI JSON API.
+
+Run locally (loopback only, unauthenticated by default)::
+
+    .venv/bin/uvicorn api.main:app --host 127.0.0.1 --port 8000
+
+For LAN/testing access set ``DJ_API_TOKEN``; the app refuses to bind beyond
+loopback without it. This module is separate from and never imports
+``app.main`` (Streamlit).
+"""
+
+from __future__ import annotations
+
+import logging
+
+from fastapi import Depends, FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from api import API_VERSION
+from api.auth import require_auth
+from api.config import ApiConfig, validate_bind_safety
+from api.errors import register_error_handlers
+from api.routers import meta
+
+logger = logging.getLogger("digital_junk.api")
+
+
+def create_app(config: ApiConfig | None = None) -> FastAPI:
+    """Build the FastAPI application.
+
+    ``validate_bind_safety`` runs first so that a misconfigured process fails
+    before serving a single request, rather than exposing an unauthenticated
+    API on the network.
+    """
+
+    config = config or ApiConfig.from_env()
+    validate_bind_safety(config)
+
+    docs_enabled = config.debug
+
+    app = FastAPI(
+        title="Digital Junk AI API",
+        version=API_VERSION,
+        docs_url="/docs" if docs_enabled else None,
+        redoc_url=None,
+        openapi_url="/openapi.json" if docs_enabled else None,
+    )
+
+    app.state.config = config
+
+    register_error_handlers(app)
+
+    if config.cors_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(config.cors_origins),
+            allow_credentials=False,
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "Accept"],
+        )
+
+    # ``/health`` stays open so readiness checks work before pairing. Every
+    # other route carries the auth dependency.
+    app.include_router(meta.router, prefix="/api")
+
+    @app.get("/api/auth/check", dependencies=[Depends(require_auth)])
+    def auth_check() -> dict[str, bool]:
+        return {"ok": True}
+
+    logger.info(
+        "Digital Junk AI API starting (bindScope=%s, authRequired=%s)",
+        config.bind_scope,
+        config.auth_required,
+    )
+
+    return app
+
+
+app = create_app()
