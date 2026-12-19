@@ -371,6 +371,52 @@ def test_job_can_be_polled_by_job_id(
     assert client.get(f"/api/jobs/{job_id}").status_code == 200
 
 
+def test_job_current_file_exposes_basename_only(
+    db_path: str, tmp_path
+) -> None:
+    """``currentFile`` must never reveal directories or the server path."""
+
+    root = tmp_path / "root"
+    nested = root / "private" / "sub"
+    nested.mkdir(parents=True)
+    (nested / "photo.txt").write_text("secret contents", encoding="utf-8")
+
+    _, client = _make_client(db_path, (("testroot", str(root)),))
+    accepted = client.post(
+        "/api/scans/desktop", json={"source": "desktop", "rootId": "testroot"}
+    ).json()
+    job_id = accepted["jobId"]
+
+    observed: list[str | None] = []
+    while True:
+        progress = client.get(f"/api/jobs/{job_id}/progress").json()
+        observed.append(progress["currentFile"])
+        if progress["status"] in {"completed", "failed"}:
+            break
+        time.sleep(0.05)
+
+    for current in observed:
+        if current is None:
+            continue
+        assert current == "photo.txt", current
+        assert "/" not in current
+        assert "\\" not in current
+        assert str(root) not in current
+        assert "private" not in current
+
+    assert observed[-1] == "photo.txt"
+
+    for path in (f"/api/jobs/{job_id}", f"/api/jobs/{job_id}/progress"):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        body = response.json()
+        assert body["currentFile"] == "photo.txt"
+        # Neither the absolute path nor any parent directory leaks.
+        assert str(root) not in response.text
+        assert "private" not in response.text
+        assert "sub/photo.txt" not in response.text
+
+
 def test_unknown_job_id_is_404_for_both_endpoints(
     db_path: str, scan_root: tuple[str, str]
 ) -> None:
