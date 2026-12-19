@@ -724,10 +724,12 @@ def commit_upload(
         ).fetchone()
         if asset is None or asset["upload_state"] != "metadata_only":
             return False
+        if content.extraction_status == "error":
+            # A failed extraction is never persisted; the asset stays
+            # ``metadata_only`` and no content row is written.
+            return False
 
-        upload_state = (
-            "uploaded" if content.extraction_status == "error" else "extracted"
-        )
+        upload_state = "extracted"
         conn.execute(
             """
             UPDATE mobile_scan_assets

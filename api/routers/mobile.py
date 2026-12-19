@@ -415,6 +415,16 @@ async def upload_content(
 
     content = await asyncio.to_thread(_extract, lease.path, extension)
 
+    if content.extraction_status == "error":
+        # Verified bytes that could not be extracted are never persisted. The
+        # temp file is deleted and the asset stays metadata-only.
+        coordinator.abort_upload(lease, verification_failed=False)
+        raise ApiError(
+            422,
+            "extraction_failed",
+            "Content extraction failed; the asset remains metadata-only.",
+        )
+
     committed = coordinator.commit_upload(lease, content)
     if not committed:
         # A terminal operation or cancellation won the barrier, or the scan
@@ -428,9 +438,7 @@ async def upload_content(
 
     coordinator.release_lease_and_file(lease)
 
-    upload_state = (
-        "uploaded" if content.extraction_status == "error" else "extracted"
-    )
+    upload_state = "extracted"
     return UploadResponse(
         scanId=lease.scan_id,
         assetId=lease.asset_id,

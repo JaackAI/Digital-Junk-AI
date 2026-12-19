@@ -413,6 +413,49 @@ def test_upload_extracts_text_and_is_one_time(client, db_path):
     assert replay.json()["error"]["code"] == "invalid_or_expired_ticket"
 
 
+def test_upload_extraction_error_leaves_asset_metadata_only(
+    client, db_path, temp_dir, monkeypatch
+):
+    scan_id = _create_scan(client)
+    _ingest(client, scan_id, [_asset("a", size=5)])
+    ticket = client.post(
+        f"/api/mobile/scans/{scan_id}/assets/1/upload-ticket",
+        json={"purpose": "content_extraction"},
+    ).json()["ticket"]
+
+    from api.routers import mobile as mobile_router
+
+    def _fail(path, extension):
+        return repo.ExtractedContentInput(
+            file_type=extension,
+            extraction_method=None,
+            extraction_status="error",
+            extracted_text=None,
+            character_count=0,
+            word_count=0,
+            error_message="Content extraction failed.",
+        )
+
+    monkeypatch.setattr(mobile_router, "_extract", _fail)
+
+    response = client.post(
+        "/api/mobile/uploads",
+        content=b"hello",
+        headers={"X-Upload-Ticket": ticket},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["error"]["code"] == "extraction_failed"
+
+    asset = _raw(db_path, "SELECT * FROM mobile_scan_assets")[0]
+    assert asset["upload_state"] == "metadata_only"
+    assert asset["hash_source"] == "device_reported"
+    assert _raw(db_path, "SELECT * FROM mobile_asset_contents") == []
+    scan = _raw(db_path, "SELECT * FROM mobile_scans")[0]
+    assert scan["files_found"] == scan["files_ingested"] + scan["files_failed"]
+    # No raw uploaded bytes and no temp file remain.
+    assert list(os.scandir(temp_dir)) == []
+
+
 def test_upload_size_mismatch_fails_upload(client, db_path):
     scan_id = _create_scan(client)
     _ingest(client, scan_id, [_asset("a", size=5)])
