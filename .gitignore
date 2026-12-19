@@ -38,3 +38,4 @@ Thumbs.db
 *.db
 *.sqlite
 *.sqlite3
+.ideavo/project
