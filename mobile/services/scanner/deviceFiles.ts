@@ -359,6 +359,12 @@ export async function discoverFolderFiles(
     options.onProgress?.(index + 1, total);
   }
 
+  // Final completion decision: a cancellation that flips true after the last
+  // per-iteration check but before this return must still discard the results.
+  if (resolveDiscoveryCompletion(false, options.isCancelled?.() ?? false) === 'cancelled') {
+    return { status: 'cancelled' };
+  }
+
   return {
     status: 'completed',
     result: {

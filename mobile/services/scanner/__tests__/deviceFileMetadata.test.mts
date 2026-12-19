@@ -379,4 +379,19 @@ test('resolveDiscoveryCompletion returns completed only when nothing cancelled',
   assert.equal(resolveDiscoveryCompletion(false, false), 'completed');
 });
 
+test('cancellation flipping true after the last processing check wins the final decision', () => {
+  // Mirrors the service's final guard: traversal already finished
+  // (traversalCancelled = false), but isCancelled() only becomes true after the
+  // per-file loop has run. The last call represents the final completion check.
+  const checks = [false, false, true];
+  let call = 0;
+  const isCancelled = () => checks[call++] ?? true;
+
+  // Per-iteration checks pass...
+  assert.equal(isCancelled(), false);
+  assert.equal(isCancelled(), false);
+  // ...then the final guard observes the late cancellation.
+  assert.equal(resolveDiscoveryCompletion(false, isCancelled()), 'cancelled');
+});
+
 
