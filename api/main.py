@@ -11,8 +11,9 @@ loopback without it. This module is separate from and never imports
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from collections.abc import AsyncIterator
 
 from fastapi import Depends, FastAPI
@@ -20,11 +21,13 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api import API_VERSION
 from api.auth import require_auth
+from api.cleanup import install_filter
 from api.config import ApiConfig, validate_bind_safety
 from api.errors import register_error_handlers
 from api.jobs.registry import JobRegistry
-from api.repository import scan_times
-from api.routers import duplicates, meta, scans, scanning, storage
+from api.repository import mobile_ingestion, scan_times
+from api.routers import duplicates, meta, mobile, scans, scanning, storage
+from api.uploads import UploadCoordinator
 
 logger = logging.getLogger("digital_junk.api")
 
@@ -39,15 +42,34 @@ def create_app(config: ApiConfig | None = None) -> FastAPI:
 
     config = config or ApiConfig.from_env()
     validate_bind_safety(config)
+    install_filter()
 
     docs_enabled = config.debug
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        yield
-        registry = getattr(app.state, "jobs", None)
-        if registry is not None:
-            registry.shutdown()
+        coordinator = getattr(app.state, "uploads", None)
+        cleanup_task = None
+        if coordinator is not None:
+            # A fresh process has no live uploads, so every temp file is stale.
+            coordinator.startup_cleanup()
+            # Sweep once immediately so expired content does not linger until
+            # the first interval elapses.
+            try:
+                await asyncio.to_thread(coordinator.sweep)
+            except Exception:  # noqa: BLE001 - startup must not be blocked
+                logger.exception("Mobile startup cleanup sweep failed")
+            cleanup_task = asyncio.create_task(coordinator.run_cleanup_loop())
+        try:
+            yield
+        finally:
+            if cleanup_task is not None:
+                cleanup_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await cleanup_task
+            registry = getattr(app.state, "jobs", None)
+            if registry is not None:
+                registry.shutdown()
 
     app = FastAPI(
         title="Digital Junk AI API",
@@ -65,9 +87,15 @@ def create_app(config: ApiConfig | None = None) -> FastAPI:
         from api.deps import build_services
 
         app.state.services = build_services(database_path)
-        # Create only the additive API-owned table. Existing tables and
+        # Create only the additive API-owned tables. Existing tables and
         # columns are untouched.
         scan_times.ensure_schema(app.state.services.database)
+        mobile_ingestion.ensure_schema(app.state.services.database)
+        app.state.uploads = UploadCoordinator(
+            app.state.services.database, config
+        )
+    else:  # pragma: no cover - default config always sets a path
+        app.state.uploads = None
 
     app.state.jobs = JobRegistry()
 
@@ -93,6 +121,7 @@ def create_app(config: ApiConfig | None = None) -> FastAPI:
     # module order, so POST and GET do not collide.
     app.include_router(scanning.router, prefix="/api")
     app.include_router(duplicates.router, prefix="/api")
+    app.include_router(mobile.router, prefix="/api")
 
     @app.get("/api/auth/check", dependencies=[Depends(require_auth)])
     def auth_check() -> dict[str, bool]:

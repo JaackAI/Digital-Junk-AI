@@ -184,6 +184,36 @@ def from_db_value(
     return from_naive_server_local(value, interpret_as_zone)
 
 
+def from_device_epoch_ms(value: int | None) -> ApiTimestamp | None:
+    """Represent an absolute epoch-millisecond value reported by a device.
+
+    Expo exposes ``modificationTime`` as milliseconds since the Unix epoch.
+    That is an absolute instant, so the value is reported as
+    ``kind="device_reported"`` with an exact ``epochMs`` and no invented
+    timezone: ``zone`` and ``offset`` are ``None`` and ``assumedZone`` is
+    ``False``. The value is never relabelled as server-captured UTC.
+    """
+
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TimestampParseError(
+            "Device epoch timestamps must be integer milliseconds."
+        )
+
+    dt = datetime.fromtimestamp(value / 1000, tz=timezone.utc)
+    return ApiTimestamp(
+        raw=str(value),
+        iso=dt.isoformat(),
+        kind=DEVICE_KIND,
+        offset=None,
+        zone=None,
+        assumedZone=False,
+        resolution="device_epoch_ms",
+        epochMs=value,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

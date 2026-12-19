@@ -16,6 +16,11 @@ Environment variables (all optional):
 - ``DJ_SCAN_ROOTS``           comma-separated ``id=path`` allowlisted roots
                               (falls back to ``Downloads``/``Documents``/
                               ``Desktop`` under the home directory when present)
+- ``DJ_UPLOAD_TICKET_TTL_SECONDS``  one-time upload ticket lifetime (default 900)
+- ``DJ_UPLOAD_TEMP_DIR``      server-owned temp directory for mobile uploads
+- ``DJ_UPLOAD_CHUNK_BYTES``   streamed upload chunk size (default 1 MiB)
+- ``DJ_MOBILE_CONTENT_RETENTION_DAYS``  extracted-text retention (default 30)
+- ``DJ_CLEANUP_INTERVAL_SECONDS``       background sweep interval (default 21600)
 
 Secrets are read into ``ApiConfig`` but must never be logged or serialised.
 """
@@ -35,6 +40,12 @@ DEFAULT_DATABASE_PATH = "data/digital_junk_ai.db"
 DEFAULT_MAX_UPLOAD_FILES = 5_000
 DEFAULT_MAX_BYTES_PER_FILE = 100 * 1024 * 1024
 DEFAULT_MAX_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
+
+DEFAULT_UPLOAD_TICKET_TTL_SECONDS = 900
+DEFAULT_UPLOAD_CHUNK_BYTES = 1024 * 1024
+DEFAULT_MOBILE_CONTENT_RETENTION_DAYS = 30
+DEFAULT_CLEANUP_INTERVAL_SECONDS = 6 * 60 * 60
+MAX_MOBILE_BATCH_ASSETS = 500
 
 
 def _env_bool(name: str, default: bool = False) -> bool:
@@ -77,6 +88,13 @@ class ApiConfig:
     # are requested by these opaque ids only.
     scan_roots: tuple[tuple[str, str], ...] = field(default_factory=tuple)
     max_scan_depth: int = 32
+    # Mobile ingestion. The temp directory is server-owned; mobile clients never
+    # choose a filesystem location.
+    upload_ticket_ttl_seconds: int = DEFAULT_UPLOAD_TICKET_TTL_SECONDS
+    upload_temp_dir: str | None = None
+    upload_chunk_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES
+    mobile_content_retention_days: int = DEFAULT_MOBILE_CONTENT_RETENTION_DAYS
+    cleanup_interval_seconds: int = DEFAULT_CLEANUP_INTERVAL_SECONDS
 
     @property
     def loopback(self) -> bool:
@@ -146,6 +164,24 @@ class ApiConfig:
             ),
             scan_roots=_parse_scan_roots(os.environ.get("DJ_SCAN_ROOTS")),
             max_scan_depth=_env_int("DJ_MAX_SCAN_DEPTH", 32),
+            upload_ticket_ttl_seconds=_env_int(
+                "DJ_UPLOAD_TICKET_TTL_SECONDS",
+                DEFAULT_UPLOAD_TICKET_TTL_SECONDS,
+            ),
+            upload_temp_dir=(
+                os.environ.get("DJ_UPLOAD_TEMP_DIR") or None
+            ),
+            upload_chunk_bytes=_env_int(
+                "DJ_UPLOAD_CHUNK_BYTES", DEFAULT_UPLOAD_CHUNK_BYTES
+            ),
+            mobile_content_retention_days=_env_int(
+                "DJ_MOBILE_CONTENT_RETENTION_DAYS",
+                DEFAULT_MOBILE_CONTENT_RETENTION_DAYS,
+            ),
+            cleanup_interval_seconds=_env_int(
+                "DJ_CLEANUP_INTERVAL_SECONDS",
+                DEFAULT_CLEANUP_INTERVAL_SECONDS,
+            ),
         )
 
 

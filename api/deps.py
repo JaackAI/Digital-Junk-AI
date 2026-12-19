@@ -35,35 +35,65 @@ class Capabilities:
     """What this process can actually do right now.
 
     Values are probed from the environment; they are never assumed. In
-    particular OCR is reported unavailable when the tesseract/poppler binaries
-    are missing.
+    particular OCR is reported available only when both the ``tesseract`` and
+    ``pdftoppm`` binaries exist; importing ``pytesseract`` is not sufficient.
     """
 
-    content_extraction: bool
+    text_extraction: bool
+    text_extraction_formats: dict[str, bool]
+    pdf_ocr_fallback: bool
     ocr: bool
     near_duplicates: bool
 
     @classmethod
     def probe(cls) -> "Capabilities":
-        content_extraction = _can_import_content_stack()
-        ocr = bool(shutil.which("tesseract"))
+        formats = _probe_text_extraction_formats()
+        # Plain text/CSV use only the standard library, so they are always
+        # available; the other formats depend on importable libraries.
+        text_extraction = True
+        ocr = _ocr_binaries_available()
         near_duplicates = _can_import_imagehash()
         return cls(
-            content_extraction=content_extraction,
+            text_extraction=text_extraction,
+            text_extraction_formats=formats,
+            pdf_ocr_fallback=ocr,
             ocr=ocr,
             near_duplicates=near_duplicates,
         )
 
 
-def _can_import_content_stack() -> bool:
+def _probe_text_extraction_formats() -> dict[str, bool]:
+    """Probe each supported format independently.
+
+    TXT and CSV are standard-library only. PDF selectable text needs
+    ``pymupdf``; DOCX needs ``python-docx``; XLSX needs ``openpyxl``.
+    """
+
+    return {
+        "txt": True,
+        "csv": True,
+        "pdfSelectableText": _can_import("pymupdf"),
+        "docx": _can_import("docx"),
+        "xlsx": _can_import("openpyxl"),
+    }
+
+
+def _can_import(module: str) -> bool:
     try:
-        import docx  # noqa: F401
-        import openpyxl  # noqa: F401
-        import pymupdf  # noqa: F401
-        import pytesseract  # noqa: F401
+        __import__(module)
     except Exception:
         return False
     return True
+
+
+def _ocr_binaries_available() -> bool:
+    """OCR requires both the tesseract and pdftoppm executables.
+
+    Importing ``pytesseract`` proves nothing: the binary may still be absent.
+    PDF OCR also needs poppler's ``pdftoppm`` to rasterise pages.
+    """
+
+    return bool(shutil.which("tesseract")) and bool(shutil.which("pdftoppm"))
 
 
 def _can_import_imagehash() -> bool:
