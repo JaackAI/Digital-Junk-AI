@@ -1,8 +1,9 @@
 /**
  * Typed client for the mobile read endpoints of the Digital Junk AI backend.
  *
- * Only read methods are implemented at Stage 1. Scan creation, ingestion,
- * upload tickets and file uploads arrive in later stages.
+ * Read methods arrived in Stage 1; Stage 5 adds scan creation, metadata batch
+ * ingestion, finalize, cancel and delete. Upload tickets and file uploads stay
+ * out of scope until Stage 6.
  *
  * All ids are server ids; device ids (`clientScanId`, `clientAssetId`) are
  * used only for idempotency and never as paths.
@@ -11,11 +12,14 @@
 import { ApiClient, type ApiClientOptions, type RequestOptions } from './client';
 import type {
   CapabilitiesResponse,
+  CreateMobileScanRequest,
   GetAssetContentQuery,
   HealthResponse,
   ListAssetsQuery,
   ListDuplicatesQuery,
   ListScansQuery,
+  MobileAssetBatchRequest,
+  MobileAssetBatchResult,
   MobileAssetContent,
   MobileAssetDetail,
   MobileAssetListResponse,
@@ -69,8 +73,7 @@ export class MobileApi {
   }
 
   /** `GET /api/mobile/scans`. */
-  listScans(
-    query: ListScansQuery = {},
+  listScans(    query: ListScansQuery = {},
     options?: RequestOptions
   ): Promise<MobileScanListResponse> {
     const qs = buildQuery({
@@ -158,6 +161,65 @@ export class MobileApi {
     });
     return this.client.get<MobileDuplicateListResponse>(
       `/api/mobile/scans/${encodeURIComponent(scanId)}/duplicates${qs}`,
+      options
+    );
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Write endpoints (Stage 5)                                              */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * `POST /api/mobile/scans` — creates a scan or resumes the existing one for
+   * the same `clientScanId`. The server returns 201 for a new scan and 200 for
+   * a resumed one; both are a success here.
+   */
+  createScan(
+    payload: CreateMobileScanRequest,
+    options?: RequestOptions
+  ): Promise<MobileScan> {
+    return this.client.post<MobileScan>('/api/mobile/scans', payload, options);
+  }
+
+  /**
+   * `POST /api/mobile/scans/{scanId}/assets/batch` — idempotent per
+   * `(scanId, clientAssetId)`. At most 500 assets; the caller chunks larger
+   * sets. The payload carries metadata only.
+   */
+  ingestBatch(
+    scanId: number,
+    payload: MobileAssetBatchRequest,
+    options?: RequestOptions
+  ): Promise<MobileAssetBatchResult> {
+    return this.client.post<MobileAssetBatchResult>(
+      `/api/mobile/scans/${encodeURIComponent(scanId)}/assets/batch`,
+      payload,
+      options
+    );
+  }
+
+  /** `POST /api/mobile/scans/{scanId}/finalize` — idempotent. */
+  finalizeScan(scanId: number, options?: RequestOptions): Promise<MobileScan> {
+    return this.client.post<MobileScan>(
+      `/api/mobile/scans/${encodeURIComponent(scanId)}/finalize`,
+      undefined,
+      options
+    );
+  }
+
+  /** `POST /api/mobile/scans/{scanId}/cancel` — idempotent for an ingest. */
+  cancelScan(scanId: number, options?: RequestOptions): Promise<MobileScan> {
+    return this.client.post<MobileScan>(
+      `/api/mobile/scans/${encodeURIComponent(scanId)}/cancel`,
+      undefined,
+      options
+    );
+  }
+
+  /** `DELETE /api/mobile/scans/{scanId}`. */
+  deleteScan(scanId: number, options?: RequestOptions): Promise<{ deleted: boolean }> {
+    return this.client.delete<{ deleted: boolean }>(
+      `/api/mobile/scans/${encodeURIComponent(scanId)}`,
       options
     );
   }

@@ -1,378 +1,348 @@
-import React, { useEffect, useRef, useState } from 'react';
-import {
-  Pressable,
-  StyleSheet,
-  Switch,
-  Text,
-  TextInput,
-  View,
-} from 'react-native';
+import React from 'react';
+import { StyleSheet, Text, View } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { AppButton } from '@/components/AppButton';
 import { Card } from '@/components/Card';
-import { ProgressBar } from '@/components/ProgressBar';
 import { Screen } from '@/components/Screen';
 import { SectionHeader } from '@/components/SectionHeader';
-import { Tag } from '@/components/Tag';
+import { StatCard, StatGrid } from '@/components/StatCard';
+import { Tag, type TagTone } from '@/components/Tag';
 import { TopBar } from '@/components/TopBar';
-import { useHaptics } from '@/hooks/useHaptics';
-import { useSettings } from '@/hooks/useSettings';
+import { formatBytes, formatNumber } from '@/constants/format';
+import { useScanController, type ScanUiPhase } from '@/hooks/useScanController';
 import { useTheme } from '@/hooks/useTheme';
+import type { ScanSession } from '@/services/scanner/scanSession';
 
-type DepthOption = 'quick' | 'standard' | 'deep';
+const PHASE_LABEL: Record<ScanUiPhase, string> = {
+  idle: 'READY',
+  running: 'IN PROGRESS',
+  empty: 'EMPTY',
+  completed: 'COMPLETED',
+  partial: 'PARTIAL',
+  failed: 'FAILED',
+  cancelled: 'CANCELLED',
+  unknown: 'UNKNOWN',
+  auth_required: 'AUTH REQUIRED',
+  interrupted: 'INTERRUPTED',
+  waiting_for_reconciliation: 'NEEDS RECONCILIATION',
+};
 
-const DEPTH_OPTIONS: { key: DepthOption; label: string; caption: string }[] = [
-  { key: 'quick', label: 'Quick', caption: 'Names and sizes only' },
-  { key: 'standard', label: 'Standard', caption: 'Adds hashing and metadata' },
-  { key: 'deep', label: 'Deep', caption: 'Adds perceptual hashes and content extraction' },
-];
+const PHASE_TONE: Record<ScanUiPhase, TagTone> = {
+  idle: 'neutral',
+  running: 'accent',
+  empty: 'neutral',
+  completed: 'success',
+  partial: 'warning',
+  failed: 'danger',
+  cancelled: 'neutral',
+  unknown: 'warning',
+  auth_required: 'danger',
+  interrupted: 'warning',
+  waiting_for_reconciliation: 'warning',
+};
 
-const PHASES = ['scanning', 'hashing', 'extracting', 'indexing'] as const;
+/** What the controller is doing right now, in plain words. Never a percent. */
+function describePhase(session: ScanSession | null, phase: ScanUiPhase): string {
+  if (!session) {
+    return phase === 'running'
+      ? 'Ask for a folder, then read and hash its files on this device.'
+      : 'Choose a folder to index. Nothing leaves the device until metadata is registered.';
+  }
+
+  switch (session.status) {
+    case 'discovery':
+      return 'Reading file names and hashing contents on this device.';
+    case 'discovered':
+      return 'Discovery finished. The session is saved locally.';
+    case 'creating_scan':
+      return 'Creating the scan on the backend.';
+    case 'registration':
+      return 'Registering file metadata with the backend in batches.';
+    case 'waiting_for_reconciliation':
+      return 'Some requests were not confirmed. Reconcile with the backend before continuing.';
+    case 'finalizing':
+      return 'Asking the backend for the final result.';
+    case 'cancelling':
+      return 'Cancelling and waiting for the backend to confirm.';
+    case 'completed':
+      return 'The backend confirmed the scan completed.';
+    case 'partial':
+      return 'The backend confirmed a partial result.';
+    case 'failed':
+      return 'The scan failed before a result could be confirmed.';
+    case 'cancelled':
+      return 'The backend confirmed the scan was cancelled.';
+    case 'unknown':
+      return 'The backend returned a status this app does not recognise.';
+    case 'auth_required':
+      return 'The backend rejected the request. Add a bearer token in Settings.';
+    case 'interrupted':
+      return 'A previous run stopped before it finished. You can resume where it stopped.';
+    case 'empty':
+      return 'No readable files were found, so no scan was sent to the backend.';
+    case 'idle':
+    default:
+      return 'Choose a folder to index.';
+  }
+}
 
 export default function ScannerScreen() {
   const theme = useTheme();
-  const haptics = useHaptics();
-  const { settings } = useSettings();
+  const scan = useScanController();
+  const session = scan.session;
+  const summary = scan.summary;
 
-  const [directory, setDirectory] = useState('');
-  const [depth, setDepth] = useState<DepthOption>(settings.defaultScanDepth);
-  const [includeHidden, setIncludeHidden] = useState(false);
-  const [includeSystem, setIncludeSystem] = useState(false);
-  const [perceptualHashes, setPerceptualHashes] = useState(true);
-  const [extractContent, setExtractContent] = useState(false);
-
-  const [previewing, setPreviewing] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [phaseIndex, setPhaseIndex] = useState(0);
-  const timer = useRef<ReturnType<typeof setInterval> | null>(null);
-  const elapsed = useRef(0);
-
-  useEffect(
-    () => () => {
-      if (timer.current) {
-        clearInterval(timer.current);
-      }
-    },
-    []
-  );
-
-  const backendReady = settings.backendEnabled && settings.backendUrl.trim().length > 0;
-
-  const stopTimer = () => {
-    if (timer.current) {
-      clearInterval(timer.current);
-      timer.current = null;
-    }
-  };
-
-  const startPreview = () => {
-    stopTimer();
-    setPreviewing(true);
-    setProgress(0);
-    setPhaseIndex(0);
-    elapsed.current = 0;
-    haptics.impact();
-
-    timer.current = setInterval(() => {
-      elapsed.current = Math.min(elapsed.current + 0.02 + Math.random() * 0.03, 1);
-      const next = elapsed.current;
-
-      setProgress(next);
-      setPhaseIndex(Math.min(Math.floor(next * PHASES.length), PHASES.length - 1));
-
-      if (next >= 1) {
-        stopTimer();
-        setPreviewing(false);
-        haptics.notify();
-      }
-    }, 120);
-  };
-
-  const canStart = directory.trim().length > 0 && !previewing;
+  const backendTotalBytes = session
+    ? session.assets.reduce((total, asset) => total + asset.metadata.sizeBytes, 0)
+    : 0;
 
   return (
     <Screen testID="scanner-screen">
-      <TopBar
-        title="Smart Scanner"
-        subtitle="Index a directory and build a storage profile"
-      />
+      <TopBar title="Smart Scanner" subtitle="Index a folder on this device" />
 
-      <Card
-        title="Target directory"
-        subtitle="Absolute path on the machine running the backend"
-      >
-        <View
-          style={[
-            styles.inputWrap,
-            {
-              backgroundColor: theme.colors.surfaceMuted,
-              borderColor: theme.colors.border,
-              borderRadius: theme.radius.md,
-            },
-          ]}
-        >
-          <MaterialCommunityIcons name="folder-search-outline" size={18} color={theme.colors.textMuted} />
-          <TextInput
-            value={directory}
-            onChangeText={setDirectory}
-            placeholder="/Users/you/Downloads"
-            placeholderTextColor={theme.colors.textMuted}
-            autoCapitalize="none"
-            autoCorrect={false}
-            style={[theme.typography.body, styles.input, { color: theme.colors.text }]}
-            testID="scanner-directory-input"
-          />
-        </View>
+      {!scan.hydrated ? null : !scan.enabled ? (
+        <Card title="Backend not configured" subtitle="Metadata is never sent without a backend">
+          <View style={styles.noticeRow}>
+            <MaterialCommunityIcons name="lan-disconnect" size={18} color={theme.colors.warning} />
+            <Text
+              style={[
+                theme.typography.caption,
+                { color: theme.colors.warning, flex: 1, marginLeft: 8 },
+              ]}
+            >
+              Add and enable a backend URL in Settings to run a real scan. Nothing is scanned or
+              uploaded until then.
+            </Text>
+          </View>
+        </Card>
+      ) : (
+        <>
+          <SectionHeader title="Source" subtitle="Only the folder you pick is read" />
 
-        <Text style={[theme.typography.micro, { color: theme.colors.textMuted, marginTop: 14, marginBottom: 8 }]}>
-          SCAN DEPTH
-        </Text>
+          <Card>
+            <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
+              The system folder picker grants read access to one folder. Files are hashed on this
+              device and only names, sizes and hashes are registered with the backend. File
+              contents are never uploaded in this stage.
+            </Text>
 
-        <View style={styles.depthRow}>
-          {DEPTH_OPTIONS.map((option) => {
-            const selected = depth === option.key;
-            return (
-              <Pressable
-                key={option.key}
-                onPress={() => setDepth(option.key)}
-                accessibilityRole="radio"
-                accessibilityState={{ selected }}
+            <View style={styles.buttonRow}>
+              <AppButton
+                label="Choose folder"
+                icon="folder-search-outline"
+                size="lg"
+                disabled={scan.busy}
+                loading={scan.busy && !session}
+                onPress={scan.start}
+                testID="scanner-start"
+              />
+              {scan.canResume ? (
+                <AppButton
+                  label="Resume"
+                  icon="play"
+                  size="lg"
+                  variant="secondary"
+                  disabled={scan.busy}
+                  onPress={scan.resume}
+                  testID="scanner-resume"
+                />
+              ) : null}
+              {scan.phase === 'running' ? (
+                <AppButton
+                  label="Cancel"
+                  icon="close"
+                  variant="danger"
+                  size="lg"
+                  onPress={scan.cancel}
+                  testID="scanner-cancel"
+                />
+              ) : null}
+            </View>
+
+            {scan.notice ? (
+              <Text
                 style={[
-                  styles.depthOption,
-                  {
-                    backgroundColor: selected ? theme.colors.accentSoft : theme.colors.surfaceMuted,
-                    borderColor: selected ? theme.colors.accentStrong : theme.colors.border,
-                    borderRadius: theme.radius.md,
-                  },
+                  theme.typography.caption,
+                  { color: theme.colors.warning, marginTop: 12 },
                 ]}
               >
+                {scan.notice}
+              </Text>
+            ) : null}
+          </Card>
+
+          <Card
+            title="Status"
+            accessory={<Tag label={PHASE_LABEL[scan.phase]} tone={PHASE_TONE[scan.phase]} />}
+          >
+            <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
+              {describePhase(session, scan.phase)}
+            </Text>
+
+            {session?.error ? (
+              <View style={[styles.noticeRow, { marginTop: 12 }]}>
+                <MaterialCommunityIcons
+                  name="alert-circle-outline"
+                  size={18}
+                  color={theme.colors.danger}
+                />
                 <Text
                   style={[
-                    theme.typography.bodyStrong,
-                    { color: selected ? theme.colors.accent : theme.colors.textSecondary },
+                    theme.typography.caption,
+                    { color: theme.colors.danger, flex: 1, marginLeft: 8 },
                   ]}
                 >
-                  {option.label}
+                  {session.error.message}
                 </Text>
+              </View>
+            ) : null}
+
+            {session ? (
+              <>
                 <Text
                   style={[
                     theme.typography.micro,
-                    { color: theme.colors.textMuted, marginTop: 4, lineHeight: 14 },
+                    { color: theme.colors.textMuted, marginTop: 14, marginBottom: 6 },
                   ]}
                 >
-                  {option.caption}
+                  {session.folderLabel || 'Selected folder'}
                 </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-      </Card>
+                <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                  Session saved on this device. Scan id: {session.clientScanId.slice(0, 8)}…
+                </Text>
+              </>
+            ) : null}
+          </Card>
 
-      <SectionHeader title="Options" />
+          {session && summary ? (
+            <>
+              <SectionHeader title="This device" subtitle="Discovery and hashing results" />
+              <StatGrid>
+                <StatCard
+                  label="Discovered"
+                  value={formatNumber(summary.locallyDiscovered)}
+                  caption="Files with metadata"
+                />
+                <StatCard
+                  label="Hash failed"
+                  value={formatNumber(summary.locallyFailed)}
+                  caption="Not registered"
+                />
+                <StatCard
+                  label="Skipped"
+                  value={formatNumber(summary.locallySkipped)}
+                  caption="Folders or entries"
+                />
+                <StatCard
+                  label="Batches"
+                  value={`${summary.batchesConfirmed}/${summary.batchesTotal}`}
+                  caption="Confirmed"
+                />
+              </StatGrid>
 
-      <Card padded={false}>
-        <OptionRow
-          icon="eye-off-outline"
-          label="Include hidden files"
-          caption="Files starting with a dot"
-          value={includeHidden}
-          onValueChange={setIncludeHidden}
-        />
-        <OptionRow
-          icon="cog-outline"
-          label="Include system files"
-          caption="OS and application resources"
-          value={includeSystem}
-          onValueChange={setIncludeSystem}
-        />
-        <OptionRow
-          icon="image-multiple-outline"
-          label="Perceptual hashing"
-          caption="Detects visually similar images"
-          value={perceptualHashes}
-          onValueChange={setPerceptualHashes}
-        />
-        <OptionRow
-          icon="file-document-outline"
-          label="Extract content"
-          caption="Reads text from documents (slower)"
-          value={extractContent}
-          onValueChange={setExtractContent}
-          last
-        />
-      </Card>
+              {summary.truncated ? (
+                <Card>
+                  <View style={styles.noticeRow}>
+                    <MaterialCommunityIcons
+                      name="content-cut"
+                      size={18}
+                      color={theme.colors.warning}
+                    />
+                    <Text
+                      style={[
+                        theme.typography.caption,
+                        { color: theme.colors.warning, flex: 1, marginLeft: 8 },
+                      ]}
+                    >
+                      Discovery stopped at the file cap. Some files were not read.
+                    </Text>
+                  </View>
+                </Card>
+              ) : null}
 
-      {previewing || progress >= 1 ? (
-        <Card title="Progress" subtitle="Interface preview">
-          <ProgressBar
-            value={progress}
-            label={`Phase: ${PHASES[phaseIndex]}`}
-            color={theme.colors.accent}
-          />
-          <View style={styles.phaseRow}>
-            {PHASES.map((phase, index) => (
-              <Tag
-                key={phase}
-                label={phase.toUpperCase()}
-                tone={index <= phaseIndex ? 'accent' : 'neutral'}
+              {session.backendScanId !== null ? (
+                <>
+                  <SectionHeader title="Backend" subtitle="Reported by the server" />
+                  <StatGrid>
+                    <StatCard
+                      label="Registered"
+                      value={formatNumber(summary.backendFilesFound ?? 0)}
+                      caption="Files found"
+                    />
+                    <StatCard
+                      label="Ingested"
+                      value={formatNumber(summary.backendFilesIngested ?? 0)}
+                      caption="By the backend"
+                    />
+                    <StatCard
+                      label="Backend failed"
+                      value={formatNumber(summary.backendFilesFailed ?? 0)}
+                      caption="Server-side"
+                    />
+                    <StatCard
+                      label="Size"
+                      value={formatBytes(backendTotalBytes)}
+                      caption="Selected metadata"
+                    />
+                  </StatGrid>
+
+                  <Card>
+                    <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                      Backend counters only reflect metadata the server received. Local discovery
+                      and hashing failures are tracked separately above and are not included in
+                      the backend&apos;s status.
+                    </Text>
+                  </Card>
+                </>
+              ) : null}
+
+              {scan.canResume ? (
+                <Card>
+                  <Text
+                    style={[
+                      theme.typography.caption,
+                      { color: theme.colors.textSecondary, marginBottom: 12 },
+                    ]}
+                  >
+                    This scan can continue from the saved session using the same identifiers.
+                  </Text>
+                  <AppButton
+                    label="Retry registration"
+                    icon="refresh"
+                    variant="secondary"
+                    fullWidth
+                    disabled={scan.busy}
+                    onPress={scan.retry}
+                  />
+                </Card>
+              ) : null}
+
+              <AppButton
+                label="Clear session"
+                icon="delete-outline"
+                variant="ghost"
+                fullWidth
+                disabled={scan.busy}
+                onPress={scan.dismiss}
               />
-            ))}
-          </View>
-        </Card>
-      ) : null}
-
-      <Card>
-        {backendReady ? (
-          <>
-            <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
-              A scan request will be sent to the configured backend
-              ({settings.backendUrl}).
-            </Text>
-            <AppButton
-              label="Start scan"
-              icon="radar"
-              size="lg"
-              fullWidth
-              disabled={!canStart}
-              onPress={startPreview}
-              style={{ marginTop: 16 }}
-              testID="scanner-start"
-            />
-          </>
-        ) : (
-          <>
-            <View style={styles.noticeRow}>
-              <MaterialCommunityIcons name="lan-disconnect" size={18} color={theme.colors.warning} />
-              <Text style={[theme.typography.caption, { color: theme.colors.warning, flex: 1, marginLeft: 8 }]}>
-                No backend connected. The Python backend still exposes a Streamlit UI and no JSON API,
-                so a real scan cannot be started yet.
-              </Text>
-            </View>
-
-            <AppButton
-              label="Preview interface"
-              variant="secondary"
-              size="lg"
-              fullWidth
-              disabled={!canStart}
-              onPress={startPreview}
-              style={{ marginTop: 16 }}
-              testID="scanner-preview"
-            />
-
-            <Text
-              style={[
-                theme.typography.micro,
-                { color: theme.colors.textMuted, marginTop: 10, textAlign: 'center' },
-              ]}
-            >
-              Runs the interface animation only — no files are read and no results are stored.
-            </Text>
-          </>
-        )}
-      </Card>
+            </>
+          ) : null}
+        </>
+      )}
     </Screen>
   );
 }
 
-interface OptionRowProps {
-  icon: React.ComponentProps<typeof MaterialCommunityIcons>['name'];
-  label: string;
-  caption: string;
-  value: boolean;
-  onValueChange: (value: boolean) => void;
-  last?: boolean;
-}
-
-function OptionRow({ icon, label, caption, value, onValueChange, last }: OptionRowProps) {
-  const theme = useTheme();
-
-  return (
-    <View
-      style={[
-        styles.optionRow,
-        {
-          borderBottomWidth: last ? 0 : 1,
-          borderBottomColor: theme.colors.border,
-          padding: theme.spacing.md,
-        },
-      ]}
-    >
-      <View
-        style={[
-          styles.optionIcon,
-          {
-            backgroundColor: theme.colors.surfaceMuted,
-            borderRadius: theme.radius.sm,
-          },
-        ]}
-      >
-        <MaterialCommunityIcons name={icon} size={18} color={theme.colors.textSecondary} />
-      </View>
-
-      <View style={styles.optionText}>
-        <Text style={[theme.typography.bodyStrong, { color: theme.colors.text }]}>{label}</Text>
-        <Text style={[theme.typography.caption, { color: theme.colors.textMuted, marginTop: 2 }]}>
-          {caption}
-        </Text>
-      </View>
-
-      <Switch
-        value={value}
-        onValueChange={onValueChange}
-        trackColor={{ false: theme.colors.surfaceMuted, true: theme.colors.accentStrong }}
-        thumbColor={value ? theme.colors.accent : theme.colors.textMuted}
-        accessibilityLabel={label}
-      />
-    </View>
-  );
-}
-
 const styles = StyleSheet.create({
-  inputWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    borderWidth: 1,
-    paddingHorizontal: 14,
-    paddingVertical: 12,
-  },
-  input: {
-    flex: 1,
-    padding: 0,
-  },
-  depthRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  depthOption: {
-    flex: 1,
-    borderWidth: 1,
-    padding: 12,
-  },
-  optionRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 12,
-  },
-  optionIcon: {
-    width: 36,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  optionText: {
-    flex: 1,
-  },
   noticeRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
   },
-  phaseRow: {
+  buttonRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-    marginTop: 12,
+    gap: 10,
+    marginTop: 16,
   },
 });

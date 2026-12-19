@@ -264,6 +264,49 @@ export interface MobileDuplicateListResponse extends PageEnvelope {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Mobile ingestion request/response types                                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * `CreateMobileScanRequest` (`api/schemas/mobile.py`). Device ids are opaque and
+ * used only for idempotency. The backend rejects unknown fields.
+ */
+export interface CreateMobileScanRequest {
+  clientScanId: string;
+  platform: string;
+  appVersion?: string | null;
+  deviceLabel?: string | null;
+}
+
+/** `MobileAssetInput` — API-safe metadata only; no URIs or paths. */
+export interface MobileAssetInput {
+  clientAssetId: string;
+  label: string;
+  extension: string | null;
+  mimeType: string | null;
+  sizeBytes: number;
+  sha256: string;
+  modifiedAtDeviceMs: number | null;
+  createdAtDeviceMs: number | null;
+}
+
+/** `MobileAssetBatchRequest` — at most 500 assets. */
+export interface MobileAssetBatchRequest {
+  assets: MobileAssetInput[];
+}
+
+/** `MobileAssetBatchResult`. */
+export interface MobileAssetBatchResult {
+  scanId: number;
+  inserted: number;
+  duplicatesIgnored: number;
+  filesFound: number;
+  filesIngested: number;
+  filesFailed: number;
+  totalSizeBytes: number;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Query parameter types (validated by `api/security/mobile_query.py`)         */
 /* -------------------------------------------------------------------------- */
 
