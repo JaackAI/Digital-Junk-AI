@@ -20,7 +20,7 @@ from api import API_VERSION
 from api.auth import require_auth
 from api.config import ApiConfig, validate_bind_safety
 from api.errors import register_error_handlers
-from api.routers import meta
+from api.routers import duplicates, meta, scans, storage
 
 logger = logging.getLogger("digital_junk.api")
 
@@ -47,6 +47,12 @@ def create_app(config: ApiConfig | None = None) -> FastAPI:
     )
 
     app.state.config = config
+    app.state.services = None  # resolved lazily from config unless set
+
+    if database_path := getattr(config, "database_path", None):
+        from api.deps import build_services
+
+        app.state.services = build_services(database_path)
 
     register_error_handlers(app)
 
@@ -62,6 +68,9 @@ def create_app(config: ApiConfig | None = None) -> FastAPI:
     # ``/health`` stays open so readiness checks work before pairing. Every
     # other route carries the auth dependency.
     app.include_router(meta.router, prefix="/api")
+    app.include_router(storage.router, prefix="/api")
+    app.include_router(scans.router, prefix="/api")
+    app.include_router(duplicates.router, prefix="/api")
 
     @app.get("/api/auth/check", dependencies=[Depends(require_auth)])
     def auth_check() -> dict[str, bool]:

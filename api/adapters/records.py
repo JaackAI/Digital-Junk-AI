@@ -39,7 +39,11 @@ _ALLOWED_SCAN_STATUS = {"completed", "partial", "failed", "running"}
 
 
 def _get(row: RowLike, key: str, index: int | None = None) -> Any:
-    """Read a column from a Row, mapping or tuple."""
+    """Read a column from a Row, mapping or tuple.
+
+    Rows from different existing methods have different widths, so a missing
+    trailing column returns ``None`` rather than raising.
+    """
 
     if isinstance(row, Mapping):
         return row.get(key)
@@ -49,7 +53,10 @@ def _get(row: RowLike, key: str, index: int | None = None) -> Any:
         pass
     if index is None:
         raise KeyError(key)
-    return row[index]
+    try:
+        return row[index]
+    except (IndexError, KeyError, TypeError):
+        return None
 
 
 def _int(value: Any) -> int:
@@ -63,9 +70,26 @@ def _int(value: Any) -> int:
 # ---------------------------------------------------------------------------
 
 
-def adapt_scan_status(value: Any) -> str:
-    status = str(value).strip().lower() if value is not None else ""
-    return status if status in _ALLOWED_SCAN_STATUS else "completed"
+def adapt_scan_status(value: Any) -> tuple[str, str | None]:
+    """Map a stored status without ever implying success.
+
+    Known statuses are preserved. An unrecognised non-empty value becomes
+    ``unknown`` and is returned as ``rawStatus`` so the original is not lost.
+    A missing status is also ``unknown``, never ``completed``.
+    """
+
+    if value is None:
+        return "unknown", None
+
+    text = str(value).strip()
+    if not text:
+        return "unknown", None
+
+    lowered = text.lower()
+    if lowered in _ALLOWED_SCAN_STATUS:
+        return lowered, None
+
+    return "unknown", text
 
 
 def adapt_scan_record(
@@ -84,6 +108,7 @@ def adapt_scan_record(
     started_raw = _get(row, "started_at", 2)
     completed_raw = _get(row, "completed_at", 3)
     started = from_db_value(started_raw, interpret_as_zone)
+    status, raw_status = adapt_scan_status(_get(row, "status", 8))
 
     return ScanRecord(
         id=_int(_get(row, "id", 0)),
@@ -94,7 +119,8 @@ def adapt_scan_record(
         filesProcessed=_int(_get(row, "files_processed", 5)),
         filesFailed=_int(_get(row, "files_failed", 6)),
         totalSizeBytes=_int(_get(row, "total_size_bytes", 7)),
-        status=adapt_scan_status(_get(row, "status", 8)),  # type: ignore[arg-type]
+        status=status,  # type: ignore[arg-type]
+        rawStatus=raw_status,
         startedAt=started,
         completedAt=from_db_value(completed_raw, interpret_as_zone),
         # The same legacy value, exposed explicitly for clients that need it.
@@ -232,11 +258,14 @@ def adapt_near_duplicate_summary(row: RowLike) -> NearDuplicateSummary:
 
 
 def adapt_duplicate_file(row: RowLike) -> DuplicateFile:
+    file_path = _get(row, "file_path", 3) or ""
     return DuplicateFile(
         id=_int(_get(row, "id", 0)),
         fileId=_int(_get(row, "file_id", 2)),
-        filePath=_get(row, "file_path", 3),
+        filePath=file_path,
+        fileName=_basename(file_path),
         sizeBytes=_int(_get(row, "file_size_bytes", 4)),
+        modifiedAt=None,
     )
 
 
@@ -274,13 +303,20 @@ def adapt_near_duplicate_group(
     interpret_as_zone: str | None = None,
 ) -> NearDuplicateGroup:
     return NearDuplicateGroup(
-        id=_int(_get(row, "id", 0)),
+        groupId=_int(_get(row, "id", 0)),
         scanId=_int(_get(row, "scan_id", 1)),
         representativeHash=_get(row, "representative_hash", 2),
         fileCount=_int(_get(row, "file_count", 3)),
         totalSizeBytes=_int(_get(row, "total_size_bytes", 4)),
         duplicateSizeBytes=_int(_get(row, "duplicate_size_bytes", 5)),
-        similarityThreshold=_int(_get(row, "similarity_threshold", 6)),
+        threshold=_int(_get(row, "similarity_threshold", 6)),
         createdAt=from_db_value(_get(row, "created_at", 7), interpret_as_zone),
         files=[adapt_near_duplicate_file(item) for item in (files or [])],
     )
+
+
+def _basename(path: str) -> str:
+    if not path:
+        return ""
+    # Works for both POSIX and Windows-style stored paths without importing os.
+    return path.replace("\\", "/").rsplit("/", 1)[-1]

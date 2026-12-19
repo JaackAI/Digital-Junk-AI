@@ -123,3 +123,16 @@ def _build_services_cached(database_path: str) -> ServiceContainer:
         duplicates=DuplicateAnalyticsService(database=database),
         near_duplicates=NearDuplicateAnalyticsService(database=database),
     )
+
+
+def services_for_request(request) -> ServiceContainer:
+    """Return the service container bound to the running application.
+
+    Falls back to the environment-configured singleton when the app did not
+    set one explicitly (for example in tests that inject a temp database).
+    """
+
+    container = getattr(request.app.state, "services", None)
+    if container is not None:
+        return container
+    return get_services()

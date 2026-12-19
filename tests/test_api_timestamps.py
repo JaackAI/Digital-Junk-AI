@@ -247,9 +247,28 @@ def test_adapt_scan_record_interprets_only_when_asked() -> None:
     assert interpreted.startedAt.zone == "Asia/Kolkata"
 
 
-def test_adapt_unknown_status_falls_back_to_completed() -> None:
+def test_adapt_unknown_status_never_impersonates_completed() -> None:
     row = (1, "/x", "2026-12-19T06:30:00", None, 0, 0, 0, 0, "weird")
-    assert records.adapt_scan_record(row).status == "completed"
+    adapted = records.adapt_scan_record(row)
+
+    assert adapted.status == "unknown"
+    assert adapted.rawStatus == "weird"
+
+
+def test_adapt_missing_status_is_unknown() -> None:
+    row = (1, "/x", "2026-12-19T06:30:00", None, 0, 0, 0, 0, None)
+    adapted = records.adapt_scan_record(row)
+
+    assert adapted.status == "unknown"
+    assert adapted.rawStatus is None
+
+
+def test_adapt_known_statuses_are_preserved() -> None:
+    for status in ("completed", "partial", "failed", "running"):
+        row = (1, "/x", None, None, 0, 0, 0, 0, status)
+        adapted = records.adapt_scan_record(row)
+        assert adapted.status == status
+        assert adapted.rawStatus is None
 
 
 def test_adapt_storage_by_category_merges_null_into_other() -> None:
@@ -322,8 +341,8 @@ def test_adapt_near_duplicate_group_with_files() -> None:
 
     group = records.adapt_near_duplicate_group(group_row, file_rows)
 
-    assert group.id == 5
-    assert group.similarityThreshold == 8
+    assert group.groupId == 5
+    assert group.threshold == 8
     assert group.files[1].similarityDistance == 3
 
 

@@ -24,7 +24,9 @@ StorageCategory = Literal[
 ]
 
 ScanSource = Literal["desktop", "mobile"]
-ScanStatus = Literal["completed", "partial", "failed", "running"]
+# ``unknown`` is a safe fallback: an unrecognised stored status is never
+# reported as a successful ``completed`` scan.
+ScanStatus = Literal["completed", "partial", "failed", "running", "unknown"]
 
 
 class StorageByExtension(BaseModel):
@@ -40,8 +42,21 @@ class StorageByCategory(BaseModel):
 
 
 class StorageSummary(BaseModel):
-    totalFiles: int
-    totalSizeBytes: int
+    """Mirrors the mobile ``StorageSummary`` contract.
+
+    Totals come from the storage tables; duplicate/near-duplicate counts come
+    from the existing summary methods. Nothing is fabricated: absent counters
+    are zero.
+    """
+
+    totalFiles: int = 0
+    totalSizeBytes: int = 0
+    fileTypes: int = 0
+    duplicateGroups: int = 0
+    duplicateFiles: int = 0
+    recoverableBytes: int = 0
+    nearDuplicateGroups: int = 0
+    nearDuplicateFiles: int = 0
 
 
 class DuplicateSummary(BaseModel):
@@ -60,7 +75,10 @@ class DuplicateFile(BaseModel):
     id: int
     fileId: int
     filePath: str
+    fileName: str
     sizeBytes: int
+    # Not stored on duplicate_files; enriched only when known, else null.
+    modifiedAt: ApiTimestamp | None = None
 
 
 class DuplicateGroup(BaseModel):
@@ -84,13 +102,13 @@ class NearDuplicateFile(BaseModel):
 
 
 class NearDuplicateGroup(BaseModel):
-    id: int
+    groupId: int
     scanId: int
     representativeHash: str
     fileCount: int
     totalSizeBytes: int
     duplicateSizeBytes: int
-    similarityThreshold: int
+    threshold: int
     createdAt: ApiTimestamp | None
     files: list[NearDuplicateFile] = []
 
@@ -107,6 +125,8 @@ class ScanRecord(BaseModel):
     filesFailed: int
     totalSizeBytes: int
     status: ScanStatus
+    # The status exactly as stored, when it did not match a known value.
+    rawStatus: str | None = None
     startedAt: ApiTimestamp | None
     completedAt: ApiTimestamp | None
     # Historical value from the legacy columns, always timezone-unknown
