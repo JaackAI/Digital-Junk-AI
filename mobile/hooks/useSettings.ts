@@ -5,6 +5,7 @@ import {
   loadSettings,
   saveSettings,
 } from '@/services/settingsStorage';
+import { setHapticsEnabled } from '@/services/haptics';
 import type { AppSettings } from '@/types';
 
 export interface UseSettingsResult {
@@ -27,6 +28,7 @@ export function useSettings(): UseSettingsResult {
     loadSettings().then((loaded) => {
       if (active) {
         setSettings(loaded);
+        setHapticsEnabled(loaded.hapticsEnabled);
         setHydrated(true);
       }
     });
@@ -39,6 +41,7 @@ export function useSettings(): UseSettingsResult {
   const update = useCallback(async (patch: Partial<AppSettings>) => {
     setSettings((current) => {
       const next = { ...current, ...patch };
+      setHapticsEnabled(next.hapticsEnabled);
       void saveSettings(next);
       return next;
     });
@@ -46,6 +49,7 @@ export function useSettings(): UseSettingsResult {
 
   const reset = useCallback(async () => {
     setSettings(defaultSettings);
+    setHapticsEnabled(defaultSettings.hapticsEnabled);
     await saveSettings(defaultSettings);
   }, []);
 

@@ -10,6 +10,7 @@ import {
 } from 'react-native';
 import { MaterialCommunityIcons } from '@expo/vector-icons';
 
+import { useHaptics } from '@/hooks/useHaptics';
 import { useTheme } from '@/hooks/useTheme';
 
 export type ButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger';
@@ -41,7 +42,17 @@ export function AppButton({
   testID,
 }: AppButtonProps) {
   const theme = useTheme();
+  const haptics = useHaptics();
   const isDisabled = disabled || loading;
+
+  const handlePress = () => {
+    if (!onPress) {
+      return;
+    }
+
+    haptics.select();
+    onPress();
+  };
 
   const palette = {
     primary: { background: theme.colors.accent, text: theme.colors.textInverse, border: theme.colors.accent },
@@ -61,7 +72,7 @@ export function AppButton({
       testID={testID}
       accessibilityRole="button"
       accessibilityState={{ disabled: isDisabled }}
-      onPress={isDisabled ? undefined : onPress}
+      onPress={isDisabled ? undefined : handlePress}
       style={({ pressed }) => [
         styles.button,
         {

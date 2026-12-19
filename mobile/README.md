@@ -1,56 +1,82 @@
-# Welcome to your Expo app 👋
+# Digital Junk AI — Mobile
 
-This is an [Expo](https://expo.dev) project created with [`create-expo-app`](https://www.npmjs.com/package/create-expo-app).
+Android and iOS client for **Digital Junk AI**, built with React Native, Expo and
+TypeScript. It is a separate application from the Python/Streamlit desktop app in
+the repository root; no Python code or database is shared or modified.
 
-## Get started
+> Your AI-powered digital decluttering assistant.
 
-1. Install dependencies
+## Status
 
-   ```bash
-   npm install
-   ```
+Milestone 1 (application foundation) is complete:
 
-2. Start the app
+- Expo Router navigation with a custom floating bottom tab bar
+- Dark navy + teal theme system with Inter typography
+- Reusable UI kit (cards, stat tiles, tags, buttons, progress, charts)
+- Seven screens: Home, Scanner, Duplicates, AI Intelligence, Analytics,
+  History, Settings
+- Settings persisted locally with AsyncStorage
+- Responsive layouts driven by measured containers, not hard-coded widths
 
-   ```bash
-   npx expo start
-   ```
+The Python backend is still a Streamlit application with **no JSON API**, so the
+client runs in **sample-data mode**. Every fabricated value is isolated in
+`services/sampleData.ts` and is always accompanied by the `SampleDataBanner`.
+Turning on "Enable backend requests" in Settings makes the app call the real
+endpoints described by `services/api/digitalJunkApi.ts`; failures are shown as
+errors, never disguised as sample data.
 
-In the output, you'll find options to open the app in a
+## Project structure
 
-- [development build](https://docs.expo.dev/develop/development-builds/introduction/)
-- [Android emulator](https://docs.expo.dev/workflow/android-studio-emulator/)
-- [iOS simulator](https://docs.expo.dev/workflow/ios-simulator/)
-- [Expo Go](https://expo.dev/go), a limited sandbox for trying out app development with Expo
-
-You can start developing by editing the files inside the **src/app** directory. This project uses [file-based routing](https://docs.expo.dev/router/introduction).
-
-## Get a fresh project
-
-When you're ready, run:
-
-```bash
-npm run reset-project
+```
+app/                    Expo Router routes
+  _layout.tsx           Root stack, fonts, theme provider, splash
+  (tabs)/_layout.tsx    Bottom tab navigator
+  (tabs)/index.tsx      Home dashboard
+  (tabs)/scanner.tsx    Smart scanner
+  (tabs)/duplicates.tsx Duplicate finder
+  (tabs)/intelligence.tsx  AI file intelligence
+  (tabs)/analytics.tsx  Storage analytics
+  history.tsx           Scan history (stack screen)
+  settings.tsx          Settings (stack screen)
+components/             Reusable UI components
+  charts/               SVG donut, bar and line charts
+constants/              Design tokens, tab config, formatters
+hooks/                  useTheme, useSettings, useDashboardData, useHaptics
+services/               API client, sample data, settings and haptics
+types/                  Shared domain types
+assets/                 Icons, splash and adaptive-icon artwork
 ```
 
-This command will move the starter code to the **example** directory and create a blank **src/app** directory where you can start developing.
+## Run the app
 
-### Other setup steps
+```bash
+cd mobile
+npm install            # if node_modules is missing
+npm start              # Expo dev server (Metro, port 8081)
+npm run android        # open in an Android emulator/device
+npm run ios            # open in the iOS simulator (macOS)
+npm run web            # run in a browser for quick UI checks
+```
 
-- To set up ESLint for linting, run `npx expo lint`, or follow our guide on ["Using ESLint and Prettier"](https://docs.expo.dev/guides/using-eslint/)
-- If you'd like to set up unit testing, follow our guide on ["Unit Testing with Jest"](https://docs.expo.dev/develop/unit-testing/)
-- Learn more about the TypeScript setup in this template in our guide on ["Using TypeScript"](https://docs.expo.dev/guides/typescript/)
+Expo Go can load the app, but a development build is required once a library
+with native code is added:
 
-## Learn more
+```bash
+npx expo run:android
+npx expo run:ios
+```
 
-To learn more about developing your project with Expo, look at the following resources:
+## Quality checks
 
-- [Expo documentation](https://docs.expo.dev/): Learn fundamentals, or go into advanced topics with our [guides](https://docs.expo.dev/guides).
-- [Learn Expo tutorial](https://docs.expo.dev/tutorial/introduction/): Follow a step-by-step tutorial where you'll create a project that runs on Android, iOS, and the web.
+```bash
+npx tsc --noEmit       # typecheck
+npx expo lint          # lint
+npx expo-doctor        # dependency/config diagnostics
+```
 
-## Join the community
+## Product rules
 
-Join our community of developers creating universal apps.
-
-- [Expo on GitHub](https://github.com/expo/expo): View our open source platform and contribute.
-- [Discord community](https://chat.expo.dev): Chat with Expo users and ask questions.
+- Never fabricate AI output; the intelligence screen states explicitly that no
+  inference service is connected.
+- The client never deletes files. Duplicate results are review-only.
+- Sample data must always be visibly labelled as such.

@@ -16,6 +16,7 @@ import { Screen } from '@/components/Screen';
 import { SectionHeader } from '@/components/SectionHeader';
 import { Tag } from '@/components/Tag';
 import { TopBar } from '@/components/TopBar';
+import { useHaptics } from '@/hooks/useHaptics';
 import { useSettings } from '@/hooks/useSettings';
 import { useTheme } from '@/hooks/useTheme';
 
@@ -31,6 +32,7 @@ const PHASES = ['scanning', 'hashing', 'extracting', 'indexing'] as const;
 
 export default function ScannerScreen() {
   const theme = useTheme();
+  const haptics = useHaptics();
   const { settings } = useSettings();
 
   const [directory, setDirectory] = useState('');
@@ -44,6 +46,7 @@ export default function ScannerScreen() {
   const [progress, setProgress] = useState(0);
   const [phaseIndex, setPhaseIndex] = useState(0);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
+  const elapsed = useRef(0);
 
   useEffect(
     () => () => {
@@ -56,28 +59,33 @@ export default function ScannerScreen() {
 
   const backendReady = settings.backendEnabled && settings.backendUrl.trim().length > 0;
 
+  const stopTimer = () => {
+    if (timer.current) {
+      clearInterval(timer.current);
+      timer.current = null;
+    }
+  };
+
   const startPreview = () => {
+    stopTimer();
     setPreviewing(true);
     setProgress(0);
     setPhaseIndex(0);
+    elapsed.current = 0;
+    haptics.impact();
 
     timer.current = setInterval(() => {
-      setProgress((current) => {
-        const next = current + 0.02 + Math.random() * 0.03;
+      elapsed.current = Math.min(elapsed.current + 0.02 + Math.random() * 0.03, 1);
+      const next = elapsed.current;
 
-        if (next >= 1) {
-          if (timer.current) {
-            clearInterval(timer.current);
-            timer.current = null;
-          }
-          setPreviewing(false);
-          setPhaseIndex(PHASES.length - 1);
-          return 1;
-        }
+      setProgress(next);
+      setPhaseIndex(Math.min(Math.floor(next * PHASES.length), PHASES.length - 1));
 
-        setPhaseIndex(Math.min(Math.floor(next * PHASES.length), PHASES.length - 1));
-        return next;
-      });
+      if (next >= 1) {
+        stopTimer();
+        setPreviewing(false);
+        haptics.notify();
+      }
     }, 120);
   };
 

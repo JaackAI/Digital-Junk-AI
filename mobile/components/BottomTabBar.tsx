@@ -4,6 +4,8 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import type { BottomTabBarProps } from 'expo-router/js-tabs';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 
+import { TAB_DEFINITIONS } from '@/constants/navigation';
+import { useHaptics } from '@/hooks/useHaptics';
 import { useTheme } from '@/hooks/useTheme';
 
 /**
@@ -14,6 +16,7 @@ import { useTheme } from '@/hooks/useTheme';
  */
 export function BottomTabBar({ state, descriptors, navigateToTab }: BottomTabBarProps) {
   const theme = useTheme();
+  const haptics = useHaptics();
   const insets = useSafeAreaInsets();
 
   return (
@@ -48,12 +51,17 @@ export function BottomTabBar({ state, descriptors, navigateToTab }: BottomTabBar
               : (options?.title ?? route.name);
 
           const onPress = () => {
+            if (focused) {
+              return;
+            }
+
+            haptics.select();
             navigateToTab(route.key);
           };
 
           const iconName = focused
             ? (options?.icon ?? 'circle')
-            : (options?.unselectedIcon ?? options?.icon ?? 'circle-outline');
+            : (options?.inactiveIcon ?? options?.icon ?? 'circle-outline');
 
           return (
             <Pressable
@@ -102,22 +110,18 @@ export function BottomTabBar({ state, descriptors, navigateToTab }: BottomTabBar
   );
 }
 
-interface TabOptions {
-  title: string;
-  icon: React.ComponentProps<typeof MaterialCommunityIcons>['name'];
-  unselectedIcon: React.ComponentProps<typeof MaterialCommunityIcons>['name'];
-}
+function optionsFor(routeName: string) {
+  const definition = TAB_DEFINITIONS.find((tab) => tab.name === routeName);
 
-function optionsFor(routeName: string): TabOptions | undefined {
-  const map: Record<string, TabOptions> = {
-    index: { title: 'Home', icon: 'view-dashboard', unselectedIcon: 'view-dashboard-outline' },
-    scanner: { title: 'Scan', icon: 'radar', unselectedIcon: 'crosshairs-gps' },
-    duplicates: { title: 'Duplicates', icon: 'layers-triple', unselectedIcon: 'layers-triple-outline' },
-    intelligence: { title: 'AI', icon: 'lightbulb', unselectedIcon: 'lightbulb-outline' },
-    analytics: { title: 'Insights', icon: 'chart-donut', unselectedIcon: 'chart-donut-variant' },
+  if (!definition) {
+    return undefined;
+  }
+
+  return {
+    title: definition.label,
+    icon: definition.activeIcon,
+    inactiveIcon: definition.icon,
   };
-
-  return map[routeName];
 }
 
 const styles = StyleSheet.create({
