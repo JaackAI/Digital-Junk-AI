@@ -95,7 +95,8 @@ def from_naive_server_local(
             kind=NAIVE_KIND,
             offset=None,
             zone=None,
-            assumedZone=True,
+            # No assumption has been made: the zone is simply unknown.
+            assumedZone=False,
             resolution="timezone_unknown",
             epochMs=None,
         )
@@ -144,7 +145,8 @@ def from_device_reported(
             kind=DEVICE_KIND,
             offset=None,
             zone=None,
-            assumedZone=True,
+            # The device value is recorded, not an assumption about a zone.
+            assumedZone=False,
             resolution="device_reported",
             epochMs=None,
         )

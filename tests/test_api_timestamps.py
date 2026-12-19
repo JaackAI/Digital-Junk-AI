@@ -63,8 +63,21 @@ def test_naive_timestamp_is_preserved_as_unknown() -> None:
     assert result.offset is None
     assert result.zone is None
     assert result.epochMs is None
-    assert result.assumedZone is True
+    assert result.assumedZone is False
     assert result.resolution == "timezone_unknown"
+
+
+def test_uninterpreted_naive_matches_exact_contract() -> None:
+    """Regression: an uninterpreted historical value makes no zone claim."""
+
+    result = from_naive_server_local("2026-12-19T06:30:00")
+
+    assert result.kind == "naive_server_local"
+    assert result.offset is None
+    assert result.zone is None
+    assert result.assumedZone is False
+    assert result.resolution == "timezone_unknown"
+    assert result.epochMs is None
 
 
 def test_naive_timestamp_interpreted_with_explicit_zone() -> None:
@@ -108,6 +121,7 @@ def test_device_reported_timestamp_is_unconverted() -> None:
     assert result.offset is None
     assert result.zone is None
     assert result.epochMs is None
+    assert result.assumedZone is False
     assert result.resolution == "device_reported"
 
 

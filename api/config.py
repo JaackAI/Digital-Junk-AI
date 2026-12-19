@@ -13,6 +13,9 @@ Environment variables (all optional):
 - ``DJ_MAX_UPLOAD_FILES``     mobile upload limit
 - ``DJ_MAX_BYTES_PER_FILE``   mobile upload limit
 - ``DJ_MAX_TOTAL_BYTES``      mobile upload limit
+- ``DJ_SCAN_ROOTS``           comma-separated ``id=path`` allowlisted roots
+                              (falls back to ``Downloads``/``Documents``/
+                              ``Desktop`` under the home directory when present)
 
 Secrets are read into ``ApiConfig`` but must never be logged or serialised.
 """
@@ -21,6 +24,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1"})
 
@@ -69,6 +73,10 @@ class ApiConfig:
     max_upload_files: int = DEFAULT_MAX_UPLOAD_FILES
     max_bytes_per_file: int = DEFAULT_MAX_BYTES_PER_FILE
     max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES
+    # ``id -> absolute directory``. The API never accepts a client path; scans
+    # are requested by these opaque ids only.
+    scan_roots: tuple[tuple[str, str], ...] = field(default_factory=tuple)
+    max_scan_depth: int = 32
 
     @property
     def loopback(self) -> bool:
@@ -136,7 +144,46 @@ class ApiConfig:
             max_total_bytes=_env_int(
                 "DJ_MAX_TOTAL_BYTES", DEFAULT_MAX_TOTAL_BYTES
             ),
+            scan_roots=_parse_scan_roots(os.environ.get("DJ_SCAN_ROOTS")),
+            max_scan_depth=_env_int("DJ_MAX_SCAN_DEPTH", 32),
         )
+
+
+def _parse_scan_roots(raw: str | None) -> tuple[tuple[str, str], ...]:
+    """Parse ``id=path,id=path``. Existing directories only.
+
+    When no roots are configured, common user folders are offered read access
+    as a convenience. Missing folders are skipped, so nothing outside the
+    home directory can ever be reached by default.
+    """
+
+    roots: list[tuple[str, str]] = []
+
+    if raw and raw.strip():
+        for entry in raw.split(","):
+            entry = entry.strip()
+            if not entry:
+                continue
+            root_id, _, path_text = entry.partition("=")
+            root_id = root_id.strip()
+            path_text = path_text.strip()
+            if not root_id or not path_text:
+                continue
+            resolved = Path(path_text).expanduser()
+            if resolved.is_dir():
+                roots.append((root_id, str(resolved.resolve())))
+    else:
+        home = Path.home()
+        for root_id, folder in (
+            ("downloads", "Downloads"),
+            ("documents", "Documents"),
+            ("desktop", "Desktop"),
+        ):
+            candidate = home / folder
+            if candidate.is_dir():
+                roots.append((root_id, str(candidate.resolve())))
+
+    return tuple(roots)
 
 
 def validate_bind_safety(config: ApiConfig) -> None:
