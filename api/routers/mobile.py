@@ -16,9 +16,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import sqlite3
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, Header, Request
+from fastapi import APIRouter, Depends, Header, Query, Request
 from fastapi.responses import JSONResponse
 
 from api.adapters.timestamps import from_utc
@@ -30,15 +31,20 @@ from api.schemas.mobile import (
     CreateMobileScanRequest,
     MobileAssetBatchRequest,
     MobileAssetBatchResult,
+    MobileAssetContentResponse,
+    MobileAssetContentSummary,
+    MobileAssetDetailResponse,
     MobileAssetListResponse,
     MobileAssetResponse,
     MobileDuplicateGroup,
     MobileDuplicateListResponse,
+    MobileScanListResponse,
     MobileScanResponse,
     UploadResponse,
     UploadTicketRequest,
     UploadTicketResponse,
 )
+from api.security import mobile_query
 from api.security.mobile_input import (
     build_asset_input,
     validate_client_scan_id,
@@ -113,6 +119,119 @@ def _error(exc: IngestionError) -> ApiError:
     return ApiError(exc.status_code, exc.code, exc.message, exc.details)
 
 
+def _db_error(exc: sqlite3.Error) -> ApiError:
+    # Logged server-side; the client body never contains internals.
+    logger.error("Mobile read query failed: %s", type(exc).__name__)
+    return ApiError(
+        503,
+        "database_unavailable",
+        "The database is temporarily unavailable.",
+    )
+
+
+def _asset_response(row) -> MobileAssetResponse:
+    return MobileAssetResponse(
+        assetId=int(row["id"]),
+        clientAssetId=row["client_asset_id"],
+        label=row["label"],
+        extension=row["extension"],
+        mimeType=row["mime_type"],
+        sizeBytes=int(row["size_bytes"]),
+        sha256=row["sha256"],
+        hashSource=row["hash_source"],
+        uploadState=row["upload_state"],
+        modifiedAtDeviceMs=row["modified_at_device_ms"],
+        createdAtDeviceMs=row["created_at_device_ms"],
+    )
+
+
+def _content_state(upload_state: str, content_row) -> str:
+    """Map an asset's upload_state + optional content row to a truthful reason.
+
+    Phase 5 invariants (verified in ``api/repository/mobile_ingestion.py``):
+
+    * ``extracted`` is only written after a content row is persisted in the
+      same transaction.
+    * ``uploaded`` is only reached via retention purge (``purge_expired_content``
+      deletes the row and flips ``extracted`` → ``uploaded``).
+
+    ``extracted`` with a missing row is therefore an inconsistent state and is
+    reported as ``not_extracted`` rather than claimed as expired.
+    """
+
+    if content_row is not None:
+        status = content_row["extraction_status"]
+        if status == "success":
+            # ``success`` without stored text is inconsistent; never claim
+            # availability we cannot honour.
+            if content_row["extracted_text"] is None:
+                return "not_extracted"
+            return "available"
+        if status == "no_text":
+            return "empty"
+        if status == "error":
+            return "extraction_failed"
+        return "not_extracted"
+
+    if upload_state == "metadata_only":
+        return "not_uploaded"
+    if upload_state == "failed":
+        return "upload_failed"
+    if upload_state == "uploaded":
+        return "expired"
+    # ``extracted`` without a row is inconsistent; anything else is unknown.
+    return "not_extracted"
+
+
+def _content_summary(upload_state: str, content_row) -> MobileAssetContentSummary:
+    reason = _content_state(upload_state, content_row)
+    if reason == "available" and content_row is not None:
+        return MobileAssetContentSummary(
+            available=True,
+            extractionStatus="success",
+            characterCount=int(content_row["character_count"]),
+            wordCount=int(content_row["word_count"]),
+            extractedAt=(
+                from_utc(content_row["extracted_at_utc"])
+                if content_row["extracted_at_utc"] is not None
+                else None
+            ),
+            retentionExpiresAt=(
+                from_utc(content_row["retention_expires_at_utc"])
+                if content_row["retention_expires_at_utc"] is not None
+                else None
+            ),
+        )
+    status = content_row["extraction_status"] if content_row is not None else (
+        "expired" if reason == "expired" else "not_extracted"
+    )
+    return MobileAssetContentSummary(
+        available=False,
+        extractionStatus=status,
+        characterCount=0,
+        wordCount=0,
+    )
+
+
+def _page_window(
+    limit: int | None, offset: int | None
+) -> tuple[int | None, int]:
+    """Resolve pagination.
+
+    When both params are omitted the caller wants the full list (Phase 5
+    behaviour): return ``(None, 0)``. Otherwise validate and apply the
+    effective window.
+    """
+
+    if limit is None and offset is None:
+        return None, 0
+    eff_limit = mobile_query.validate_limit(
+        limit if limit is not None else mobile_query.DEFAULT_PAGE_LIMIT
+    )
+    eff_offset = mobile_query.validate_offset(offset or 0)
+    return eff_limit, eff_offset
+
+
 @router.post("/scans", response_model=MobileScanResponse)
 def create_scan(
     request: Request, payload: CreateMobileScanRequest
@@ -139,6 +258,50 @@ def create_scan(
     return JSONResponse(status_code=201 if created else 200, content=body)
 
 
+@router.get("/scans", response_model=MobileScanListResponse)
+def list_scans(
+    request: Request,
+    limit: int | None = Query(default=None),
+    offset: int | None = Query(default=None),
+    status: str | None = Query(default=None),
+    platform: str | None = Query(default=None),
+    clientScanId: str | None = Query(default=None),  # noqa: N803
+) -> MobileScanListResponse:
+    database = _services(request).database
+    try:
+        wanted_status = mobile_query.validate_status(status)
+        wanted_platform = mobile_query.validate_platform(platform)
+        wanted_client = mobile_query.validate_client_scan_id(clientScanId)
+        page_limit, page_offset = _page_window(limit, offset)
+
+        # Count and page run inside one read transaction in the repository.
+        rows, total = repo.list_scans(
+            database,
+            status=wanted_status,
+            platform=wanted_platform,
+            client_scan_id=wanted_client,
+            limit=page_limit,
+            offset=page_offset,
+        )
+    except IngestionError as exc:
+        raise _error(exc) from exc
+    except sqlite3.Error as exc:
+        raise _db_error(exc) from exc
+
+    has_more = (
+        False
+        if page_limit is None
+        else page_offset + len(rows) < total
+    )
+    return MobileScanListResponse(
+        scans=[_scan_response(row) for row in rows],
+        limit=page_limit if page_limit is not None else total,
+        offset=page_offset,
+        total=total,
+        hasMore=has_more,
+    )
+
+
 @router.get("/scans/{scan_id}", response_model=MobileScanResponse)
 def get_scan(request: Request, scan_id: int) -> MobileScanResponse:
     row = repo.get_scan(_services(request).database, scan_id)
@@ -148,28 +311,173 @@ def get_scan(request: Request, scan_id: int) -> MobileScanResponse:
 
 
 @router.get("/scans/{scan_id}/assets", response_model=MobileAssetListResponse)
-def list_assets(request: Request, scan_id: int) -> MobileAssetListResponse:
+def list_assets(
+    request: Request,
+    scan_id: int,
+    limit: int | None = Query(default=None),
+    offset: int | None = Query(default=None),
+    q: str | None = Query(default=None),
+    searchIn: str | None = Query(default=None),  # noqa: N803
+    uploadState: str | None = Query(default=None),  # noqa: N803
+    extension: str | None = Query(default=None),
+    minSizeBytes: int | None = Query(default=None),  # noqa: N803
+    maxSizeBytes: int | None = Query(default=None),  # noqa: N803
+    sort: str | None = Query(default=None),
+    order: str | None = Query(default=None),
+) -> MobileAssetListResponse:
     database = _services(request).database
     if repo.get_scan(database, scan_id) is None:
         raise ApiError(404, "unknown_scan", "The scan was not found.")
 
-    assets = [
-        MobileAssetResponse(
-            assetId=int(row["id"]),
-            clientAssetId=row["client_asset_id"],
-            label=row["label"],
-            extension=row["extension"],
-            mimeType=row["mime_type"],
-            sizeBytes=int(row["size_bytes"]),
-            sha256=row["sha256"],
-            hashSource=row["hash_source"],
-            uploadState=row["upload_state"],
-            modifiedAtDeviceMs=row["modified_at_device_ms"],
-            createdAtDeviceMs=row["created_at_device_ms"],
+    try:
+        wanted_q = mobile_query.validate_query(q)
+        wanted_scope = mobile_query.validate_search_in(searchIn)
+        wanted_state = mobile_query.validate_upload_state(uploadState)
+        wanted_extension = mobile_query.validate_extension(extension)
+        wanted_min, wanted_max = mobile_query.validate_size_range(
+            minSizeBytes, maxSizeBytes
         )
-        for row in repo.list_assets(database, scan_id)
-    ]
-    return MobileAssetListResponse(scanId=scan_id, assets=assets)
+        wanted_sort = mobile_query.validate_sort(sort)
+        wanted_order = mobile_query.validate_order(order)
+        page_limit, page_offset = _page_window(limit, offset)
+
+        # Count and page run inside one read transaction in the repository.
+        rows, total = repo.list_assets_page(
+            database,
+            scan_id,
+            upload_state=wanted_state,
+            extension=wanted_extension,
+            min_size_bytes=wanted_min,
+            max_size_bytes=wanted_max,
+            q=wanted_q,
+            search_in=wanted_scope,
+            sort=wanted_sort,
+            order=wanted_order,
+            limit=page_limit,
+            offset=page_offset,
+        )
+    except IngestionError as exc:
+        raise _error(exc) from exc
+    except sqlite3.Error as exc:
+        raise _db_error(exc) from exc
+
+    has_more = (
+        False
+        if page_limit is None
+        else page_offset + len(rows) < total
+    )
+    return MobileAssetListResponse(
+        scanId=scan_id,
+        assets=[_asset_response(row) for row in rows],
+        limit=page_limit if page_limit is not None else total,
+        offset=page_offset,
+        total=total,
+        hasMore=has_more,
+    )
+
+
+@router.get(
+    "/scans/{scan_id}/assets/{asset_id}",
+    response_model=MobileAssetDetailResponse,
+)
+def get_asset_detail(
+    request: Request, scan_id: int, asset_id: int
+) -> MobileAssetDetailResponse:
+    database = _services(request).database
+    if repo.get_scan(database, scan_id) is None:
+        raise ApiError(404, "unknown_scan", "The scan was not found.")
+
+    try:
+        asset, content = repo.get_asset_detail(database, scan_id, asset_id)
+    except sqlite3.Error as exc:
+        raise _db_error(exc) from exc
+    if asset is None:
+        raise ApiError(404, "asset_not_found", "The asset was not found.")
+
+    base = _asset_response(asset)
+    return MobileAssetDetailResponse(
+        **base.model_dump(),
+        content=_content_summary(asset["upload_state"], content),
+    )
+
+
+@router.get(
+    "/scans/{scan_id}/assets/{asset_id}/content",
+    response_model=MobileAssetContentResponse,
+)
+def get_asset_content(
+    request: Request,
+    scan_id: int,
+    asset_id: int,
+    maxCharacters: int = Query(  # noqa: N803
+        default=mobile_query.DEFAULT_MAX_CHARACTERS
+    ),
+) -> MobileAssetContentResponse:
+    database = _services(request).database
+    if repo.get_scan(database, scan_id) is None:
+        raise ApiError(404, "unknown_scan", "The scan was not found.")
+
+    try:
+        cap = mobile_query.validate_max_characters(maxCharacters)
+    except IngestionError as exc:
+        raise _error(exc) from exc
+
+    try:
+        asset, content = repo.get_asset_content(database, scan_id, asset_id)
+    except sqlite3.Error as exc:
+        raise _db_error(exc) from exc
+    if asset is None:
+        raise ApiError(404, "asset_not_found", "The asset was not found.")
+
+    reason = _content_state(asset["upload_state"], content)
+
+    if reason != "available" or content is None:
+        status = content["extraction_status"] if content is not None else (
+            "expired" if reason == "expired" else "not_extracted"
+        )
+        return MobileAssetContentResponse(
+            scanId=scan_id,
+            assetId=asset_id,
+            available=False,
+            reason=reason,
+            extractionStatus=status,
+        )
+
+    text = content["extracted_text"]
+    if text is None:
+        # ``success`` without stored text is inconsistent; never fabricate.
+        return MobileAssetContentResponse(
+            scanId=scan_id,
+            assetId=asset_id,
+            available=False,
+            reason="not_extracted",
+            extractionStatus="not_extracted",
+        )
+
+    truncated = len(text) > cap
+    page_text = text[:cap] if truncated else text
+
+    return MobileAssetContentResponse(
+        scanId=scan_id,
+        assetId=asset_id,
+        available=True,
+        reason="available",
+        extractionStatus="success",
+        extractedText=page_text,
+        characterCount=int(content["character_count"]),
+        wordCount=int(content["word_count"]),
+        truncated=truncated,
+        extractedAt=(
+            from_utc(content["extracted_at_utc"])
+            if content["extracted_at_utc"] is not None
+            else None
+        ),
+        retentionExpiresAt=(
+            from_utc(content["retention_expires_at_utc"])
+            if content["retention_expires_at_utc"] is not None
+            else None
+        ),
+    )
 
 
 @router.post(
@@ -228,16 +536,49 @@ def delete(request: Request, scan_id: int) -> dict[str, bool]:
 @router.get(
     "/scans/{scan_id}/duplicates", response_model=MobileDuplicateListResponse
 )
-def duplicates(request: Request, scan_id: int) -> MobileDuplicateListResponse:
+def duplicates(
+    request: Request,
+    scan_id: int,
+    limit: int | None = Query(default=None),
+    offset: int | None = Query(default=None),
+    includeAssets: bool = Query(default=True),  # noqa: N803
+    minFileCount: int = Query(default=2),  # noqa: N803
+) -> MobileDuplicateListResponse:
     database = _services(request).database
     if repo.get_scan(database, scan_id) is None:
         raise ApiError(404, "unknown_scan", "The scan was not found.")
 
-    groups = [
-        MobileDuplicateGroup(**group)
-        for group in repo.get_duplicate_groups(database, scan_id)
-    ]
-    return MobileDuplicateListResponse(scanId=scan_id, groups=groups)
+    try:
+        wanted_min = mobile_query.validate_min_file_count(minFileCount)
+        page_limit, page_offset = _page_window(limit, offset)
+    except IngestionError as exc:
+        raise _error(exc) from exc
+
+    try:
+        groups, total = repo.list_duplicate_groups_page(
+            database,
+            scan_id,
+            include_assets=includeAssets,
+            min_file_count=wanted_min,
+            limit=page_limit,
+            offset=page_offset,
+        )
+    except sqlite3.Error as exc:
+        raise _db_error(exc) from exc
+
+    has_more = (
+        False
+        if page_limit is None
+        else page_offset + len(groups) < total
+    )
+    return MobileDuplicateListResponse(
+        scanId=scan_id,
+        groups=[MobileDuplicateGroup(**group) for group in groups],
+        limit=page_limit if page_limit is not None else total,
+        offset=page_offset,
+        total=total,
+        hasMore=has_more,
+    )
 
 
 @router.post(

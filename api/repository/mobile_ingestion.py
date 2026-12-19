@@ -893,3 +893,351 @@ def get_duplicate_groups(
                 }
             )
         return result
+
+
+# ---------------------------------------------------------------------------
+# Read-only queries (Phase 6)
+# ---------------------------------------------------------------------------
+
+# Fixed allow-listed sort fragments. Values are never interpolated from input.
+_ASSET_SORT = {
+    "assetId": "a.id",
+    "size": "a.size_bytes",
+    "label": "a.label",
+}
+_SEARCH_IN = frozenset({"label", "extension", "content", "all"})
+
+
+@contextmanager
+def read_transaction(database: Database) -> Iterator[sqlite3.Connection]:
+    """Open an explicit deferred read transaction.
+
+    ``BEGIN`` (not ``BEGIN IMMEDIATE``) acquires no write lock. Both the count
+    and the page query observe one consistent snapshot: SQLite holds a read
+    transaction from the first ``SELECT`` until ``COMMIT``. The connection is
+    always closed, and any error rolls the transaction back.
+    """
+
+    connection = database.get_connection()
+    connection.isolation_level = None
+    try:
+        connection.execute("BEGIN")
+        try:
+            yield connection
+        except BaseException:
+            connection.execute("ROLLBACK")
+            raise
+        else:
+            connection.execute("COMMIT")
+    finally:
+        connection.close()
+
+
+def _scan_where(
+    status: str | None,
+    platform: str | None,
+    client_scan_id: str | None,
+) -> tuple[str, list[object]]:
+    clauses: list[str] = []
+    params: list[object] = []
+    if status is not None:
+        clauses.append("status = ?")
+        params.append(status)
+    if platform is not None:
+        clauses.append("platform = ?")
+        params.append(platform)
+    if client_scan_id is not None:
+        clauses.append("client_scan_id = ?")
+        params.append(client_scan_id)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    return where, params
+
+
+def list_scans(
+    database: Database,
+    *,
+    status: str | None = None,
+    platform: str | None = None,
+    client_scan_id: str | None = None,
+    limit: int | None,
+    offset: int,
+) -> tuple[list[sqlite3.Row], int]:
+    """Return ``(page, total)`` for mobile scans, newest (id DESC) first.
+
+    ``limit=None`` returns every matching row. The count and page run inside one
+    read transaction so both observe the same snapshot.
+    """
+
+    where, params = _scan_where(status, platform, client_scan_id)
+    with read_transaction(database) as conn:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS n FROM mobile_scans{where}", params
+            ).fetchone()["n"]
+        )
+        if limit is None:
+            rows = conn.execute(
+                f"SELECT * FROM mobile_scans{where} ORDER BY id DESC",
+                params,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT * FROM mobile_scans{where} "
+                "ORDER BY id DESC LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+        return list(rows), total
+
+
+def _asset_where(
+    scan_id: int,
+    *,
+    upload_state: str | None,
+    extension: str | None,
+    min_size_bytes: int | None,
+    max_size_bytes: int | None,
+    q: str | None,
+    search_in: str,
+) -> tuple[str, str, list[object]]:
+    """Build ``(join, where, params)`` for an asset query.
+
+    Table aliases: ``a`` = ``mobile_scan_assets``, ``c`` =
+    ``mobile_asset_contents``. The search uses ``instr`` (not ``LIKE``) so
+    ``%`` and ``_`` are literal, and every value is bound.
+    """
+
+    clauses: list[str] = ["a.mobile_scan_id = ?"]
+    params: list[object] = [scan_id]
+    join = ""
+
+    if upload_state is not None:
+        clauses.append("a.upload_state = ?")
+        params.append(upload_state)
+    if extension is not None:
+        clauses.append("a.extension = ?")
+        params.append(extension)
+    if min_size_bytes is not None:
+        clauses.append("a.size_bytes >= ?")
+        params.append(min_size_bytes)
+    if max_size_bytes is not None:
+        clauses.append("a.size_bytes <= ?")
+        params.append(max_size_bytes)
+
+    if q is not None:
+        if search_in in {"content", "all"}:
+            join = (
+                " LEFT JOIN mobile_asset_contents c"
+                " ON c.asset_id = a.id"
+            )
+        label_match = "instr(lower(a.label), lower(?)) > 0"
+        extension_match = (
+            "instr(lower(COALESCE(a.extension, '')), lower(?)) > 0"
+        )
+        content_match = (
+            "instr(lower(COALESCE(c.extracted_text, '')), lower(?)) > 0"
+        )
+        if search_in == "label":
+            clauses.append(label_match)
+            params.append(q)
+        elif search_in == "extension":
+            clauses.append(extension_match)
+            params.append(q)
+        elif search_in == "content":
+            clauses.append(content_match)
+            params.append(q)
+        else:  # "all"
+            clauses.append(
+                f"({label_match} OR {extension_match} OR {content_match})"
+            )
+            params.extend([q, q, q])
+
+    where = " WHERE " + " AND ".join(clauses)
+    return join, where, params
+
+
+def list_assets_page(
+    database: Database,
+    scan_id: int,
+    *,
+    upload_state: str | None = None,
+    extension: str | None = None,
+    min_size_bytes: int | None = None,
+    max_size_bytes: int | None = None,
+    q: str | None = None,
+    search_in: str = "label",
+    sort: str = "assetId",
+    order: str = "asc",
+    limit: int | None,
+    offset: int,
+) -> tuple[list[sqlite3.Row], int]:
+    """Return ``(page, total)`` for a scan's assets under filters/search."""
+
+    if search_in not in _SEARCH_IN:
+        raise ValueError("unsupported search scope")
+    sort_column = _ASSET_SORT.get(sort)
+    if sort_column is None:
+        raise ValueError("unsupported sort")
+    direction = "DESC" if order.lower() == "desc" else "ASC"
+
+    join, where, params = _asset_where(
+        scan_id,
+        upload_state=upload_state,
+        extension=extension,
+        min_size_bytes=min_size_bytes,
+        max_size_bytes=max_size_bytes,
+        q=q,
+        search_in=search_in,
+    )
+    from_clause = f"FROM mobile_scan_assets a{join}"
+
+    with read_transaction(database) as conn:
+        total = int(
+            conn.execute(
+                f"SELECT COUNT(*) AS n {from_clause}{where}", params
+            ).fetchone()["n"]
+        )
+        if limit is None:
+            rows = conn.execute(
+                f"SELECT a.* {from_clause}{where} "
+                f"ORDER BY {sort_column} {direction}, a.id ASC",
+                params,
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                f"SELECT a.* {from_clause}{where} "
+                f"ORDER BY {sort_column} {direction}, a.id ASC "
+                "LIMIT ? OFFSET ?",
+                (*params, limit, offset),
+            ).fetchall()
+        return list(rows), total
+
+
+def get_asset_detail(
+    database: Database, scan_id: int, asset_id: int
+) -> tuple[sqlite3.Row | None, sqlite3.Row | None]:
+    """Return ``(asset_row, content_row)`` scoped by both ids.
+
+    Either may be ``None``. The content row is ``None`` when no content was
+    ever stored (metadata-only, failed, or retained-out).
+    """
+
+    with read_transaction(database) as conn:
+        asset = conn.execute(
+            """
+            SELECT * FROM mobile_scan_assets
+            WHERE id = ? AND mobile_scan_id = ?
+            """,
+            (asset_id, scan_id),
+        ).fetchone()
+        if asset is None:
+            return None, None
+        content = conn.execute(
+            """
+            SELECT c.* FROM mobile_asset_contents c
+            JOIN mobile_scan_assets a ON a.id = c.asset_id
+            WHERE a.id = ? AND a.mobile_scan_id = ?
+            """,
+            (asset_id, scan_id),
+        ).fetchone()
+        return asset, content
+
+
+def get_asset_content(
+    database: Database, scan_id: int, asset_id: int
+) -> tuple[sqlite3.Row | None, sqlite3.Row | None]:
+    """Return ``(asset_state_row, content_row)`` scoped by both ids.
+
+    The asset row carries ``upload_state`` so the router can map availability
+    truthfully; the content row is ``None`` when absent.
+    """
+
+    with read_transaction(database) as conn:
+        asset = conn.execute(
+            """
+            SELECT id, upload_state FROM mobile_scan_assets
+            WHERE id = ? AND mobile_scan_id = ?
+            """,
+            (asset_id, scan_id),
+        ).fetchone()
+        if asset is None:
+            return None, None
+        content = conn.execute(
+            "SELECT * FROM mobile_asset_contents WHERE asset_id = ?",
+            (asset_id,),
+        ).fetchone()
+        return asset, content
+
+
+def list_duplicate_groups_page(
+    database: Database,
+    scan_id: int,
+    *,
+    include_assets: bool,
+    min_file_count: int,
+    limit: int | None,
+    offset: int,
+) -> tuple[list[dict[str, object]], int]:
+    """Return ``(page, total)`` of exact duplicate groups for one scan."""
+
+    with read_transaction(database) as conn:
+        total = int(
+            conn.execute(
+                """
+                SELECT COUNT(*) AS n FROM mobile_duplicate_groups
+                WHERE mobile_scan_id = ? AND file_count >= ?
+                """,
+                (scan_id, min_file_count),
+            ).fetchone()["n"]
+        )
+        if limit is None:
+            groups = conn.execute(
+                """
+                SELECT * FROM mobile_duplicate_groups
+                WHERE mobile_scan_id = ? AND file_count >= ?
+                ORDER BY id ASC
+                """,
+                (scan_id, min_file_count),
+            ).fetchall()
+        else:
+            groups = conn.execute(
+                """
+                SELECT * FROM mobile_duplicate_groups
+                WHERE mobile_scan_id = ? AND file_count >= ?
+                ORDER BY id ASC LIMIT ? OFFSET ?
+                """,
+                (scan_id, min_file_count, limit, offset),
+            ).fetchall()
+
+        result: list[dict[str, object]] = []
+        for group in groups:
+            members: list[sqlite3.Row] = []
+            if include_assets:
+                members = conn.execute(
+                    """
+                    SELECT a.id AS asset_id, a.label, a.size_bytes, a.sha256
+                    FROM mobile_duplicate_group_assets ga
+                    JOIN mobile_scan_assets a ON a.id = ga.asset_id
+                    WHERE ga.group_id = ? AND ga.mobile_scan_id = ?
+                    ORDER BY a.id ASC
+                    """,
+                    (int(group["id"]), scan_id),
+                ).fetchall()
+            result.append(
+                {
+                    "id": int(group["id"]),
+                    "fileHash": group["file_hash"],
+                    "fileCount": int(group["file_count"]),
+                    "totalSizeBytes": int(group["total_size_bytes"]),
+                    "duplicateSizeBytes": int(group["duplicate_size_bytes"]),
+                    "assets": [
+                        {
+                            "assetId": int(member["asset_id"]),
+                            "label": member["label"],
+                            "sizeBytes": int(member["size_bytes"]),
+                            "sha256": member["sha256"],
+                        }
+                        for member in members
+                    ],
+                }
+            )
+        return result, total

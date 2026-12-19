@@ -88,6 +88,12 @@ class MobileAssetResponse(BaseModel):
 class MobileAssetListResponse(BaseModel):
     scanId: int
     assets: list[MobileAssetResponse]
+    # Phase 6 additive pagination envelope. Omitted by Phase 5 responses, so
+    # old clients are unaffected.
+    limit: int | None = None
+    offset: int | None = None
+    total: int | None = None
+    hasMore: bool | None = None
 
 
 class UploadTicketRequest(BaseModel):
@@ -133,3 +139,49 @@ class MobileDuplicateGroup(BaseModel):
 class MobileDuplicateListResponse(BaseModel):
     scanId: int
     groups: list[MobileDuplicateGroup]
+    limit: int | None = None
+    offset: int | None = None
+    total: int | None = None
+    hasMore: bool | None = None
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 read models
+# ---------------------------------------------------------------------------
+
+
+class MobileScanListResponse(BaseModel):
+    scans: list[MobileScanResponse]
+    limit: int | None = None
+    offset: int | None = None
+    total: int | None = None
+    hasMore: bool | None = None
+
+
+class MobileAssetContentSummary(BaseModel):
+    """Availability summary; never carries extracted text."""
+
+    available: bool
+    extractionStatus: str
+    characterCount: int = 0
+    wordCount: int = 0
+    extractedAt: ApiTimestamp | None = None
+    retentionExpiresAt: ApiTimestamp | None = None
+
+
+class MobileAssetDetailResponse(MobileAssetResponse):
+    content: MobileAssetContentSummary
+
+
+class MobileAssetContentResponse(BaseModel):
+    scanId: int
+    assetId: int
+    available: bool
+    reason: str
+    extractionStatus: str
+    extractedText: str | None = None
+    characterCount: int = 0
+    wordCount: int = 0
+    truncated: bool = False
+    extractedAt: ApiTimestamp | None = None
+    retentionExpiresAt: ApiTimestamp | None = None
