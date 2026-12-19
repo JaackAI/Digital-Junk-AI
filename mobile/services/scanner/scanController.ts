@@ -291,7 +291,7 @@ export class ScanController {
     // Pre-flight limits before touching the backend.
     const violation = describeLimitViolation(session.assets, this.deps.limits);
     if (violation) {
-      return this.finishWithError(session, 'limit_exceeded', violation);
+      return await this.finishWithError(session, 'limit_exceeded', violation);
     }
 
     if (session.backendScanId === null) {
@@ -319,7 +319,7 @@ export class ScanController {
           }
           created = found;
         } else {
-          return this.finishWithError(session, classified.code ?? 'create_failed', classified.message);
+          return await this.finishWithError(session, classified.code ?? 'create_failed', classified.message);
         }
       }
 
@@ -388,9 +388,22 @@ export class ScanController {
 
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       // Write-ahead: persist the sent state before the request leaves the app.
+      // If this write fails we must not send the batch: the durable marker that
+      // proves the request was attempted would be missing after a restart.
       const marked = this.markBatch(current, batch.index, 'sent', batch.attempt + 1);
       current = marked;
-      await this.persist(current);
+      try {
+        await this.persist(current);
+      } catch (error) {
+        return {
+          session: this.failWithoutPersisting(
+            current,
+            'persist_failed',
+            `The batch could not be saved on this device before sending, so nothing was sent. ${this.failureMessage(error)}`
+          ),
+          stop: true,
+        };
+      }
 
       let input;
       try {
@@ -759,15 +772,35 @@ export class ScanController {
     };
   }
 
-  private finishWithError(
+  /**
+   * Finish in a failed state and persist it. The write is awaited: a failure
+   * here must never surface as an unhandled rejection, and the returned state
+   * must not claim to be durable when the write did not land. The original
+   * operation error is preserved (same `code`, message kept as a prefix) while
+   * the persistence failure is reported alongside it.
+   */
+  private async finishWithError(
     session: ScanSession,
     code: string,
     message: string
-  ): ScanSession {
+  ): Promise<ScanSession> {
     const next = this.finishWithErrorSync(session, code, message);
     this.current = next;
-    void this.persist(next);
-    return next;
+    try {
+      await this.persist(next);
+      return next;
+    } catch (error) {
+      const unpersisted: ScanSession = {
+        ...next,
+        error: {
+          code,
+          message: `${message} This failed state could not be saved on this device (${this.failureMessage(error)}), so it will not survive an app restart.`,
+        },
+      };
+      this.current = unpersisted;
+      this.deps.onUpdate?.(unpersisted);
+      return unpersisted;
+    }
   }
 
   private finishWithErrorSync(session: ScanSession, code: string, message: string): ScanSession {
@@ -779,7 +812,30 @@ export class ScanController {
     };
   }
 
+  /**
+   * Settle a failure in memory when the durable write itself failed. The state
+   * is intentionally not persisted and the UI is told it is not durable.
+   */
+  private failWithoutPersisting(
+    session: ScanSession,
+    code: string,
+    message: string
+  ): ScanSession {
+    const next = this.finishWithErrorSync(session, code, message);
+    this.current = next;
+    this.deps.onUpdate?.(next);
+    return next;
+  }
+
   private messageOf(error: unknown): string {
+    return this.deps.classifyError(error).message;
+  }
+
+  /** Human-readable message for a persistence failure (no paths or secrets). */
+  private failureMessage(error: unknown): string {
+    if (error instanceof Error && error.message) {
+      return error.message;
+    }
     return this.deps.classifyError(error).message;
   }
 

@@ -220,6 +220,45 @@ class FakeDiscovery implements ScanDiscovery {
 
 const LIMITS = { maxFiles: 5000, maxBytesPerFile: 100 * 1024 * 1024, maxTotalBytes: 2 * 1024 ** 3 };
 
+/**
+ * Store that rejects a save matching `shouldReject` without applying it, so the
+ * previously persisted record remains the last valid one on disk.
+ */
+function rejectingStore(
+  shouldReject: (session: ScanSession) => boolean,
+  initial: ScanSession | null = null
+): { store: ScanControllerDeps['store']; peek(): ScanSession | null } {
+  const memory = createMemoryScanSessionStore(initial);
+  return {
+    store: {
+      load: () => memory.load(),
+      save: async (session) => {
+        if (shouldReject(session)) {
+          throw new Error('simulated storage write failure');
+        }
+        await memory.save(session);
+      },
+      clear: () => memory.clear(),
+    },
+    peek: () => memory.peek(),
+  };
+}
+
+/** Collect unhandled rejections for the duration of a test. */
+function watchUnhandled(): { readonly events: unknown[]; stop(): void } {
+  const events: unknown[] = [];
+  const listener = (reason: unknown) => {
+    events.push(reason);
+  };
+  process.on('unhandledRejection', listener);
+  return {
+    events,
+    stop() {
+      process.off('unhandledRejection', listener);
+    },
+  };
+}
+
 function makeDeps(
   api: ScanApi,
   discovery: ScanDiscovery,
@@ -912,6 +951,90 @@ test('progress reports confirmed batches, not fabricated percentages', async () 
   const summary = controller.summary(result.session);
   assert.equal(summary?.batchesTotal, 3);
   assert.equal(summary?.batchesConfirmed, 3);
+});
+
+/* -------------------------------------------------------------------------- */
+/* Write-ahead persistence safety                                             */
+/* -------------------------------------------------------------------------- */
+
+test('a failed write-ahead save sends no batch request and confirms nothing', async () => {
+  const api = new FakeApi({});
+  const discovery = new FakeDiscovery(
+    { status: 'picked', directory: {} },
+    { status: 'completed', result: discoveryResult(2) }
+  );
+  // Reject only the "sent" write-ahead marker; earlier saves succeed.
+  const failing = rejectingStore((session) =>
+    session.batches.some((batch) => batch.state === 'sent')
+  );
+  const watcher = watchUnhandled();
+  try {
+    const { deps } = makeDeps(api, discovery, { store: failing.store });
+    const controller = new ScanController(deps);
+    const result = await controller.start();
+
+    // Give any stray unhandled rejection a chance to surface.
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(api.ingestCalls.length, 0, 'no batch request is sent');
+    assert.equal(api.finalizeCalls, 0);
+    assert.equal(result.session?.status, 'failed');
+    assert.equal(result.session?.error?.code, 'persist_failed');
+    assert.equal(
+      result.session?.batches.every((batch) => batch.state !== 'confirmed'),
+      true,
+      'no batch is confirmed'
+    );
+
+    // The previously persisted record is still valid and untouched.
+    const persisted = failing.peek();
+    assert.ok(persisted);
+    assert.equal(persisted.status, 'registration');
+    assert.equal(persisted.batches[0].state, 'pending');
+    assert.equal(persisted.clientScanId, CLIENT_SCAN_ID);
+
+    assert.deepEqual(watcher.events, [], 'no unhandled rejection');
+  } finally {
+    watcher.stop();
+  }
+});
+
+test('a failed failure-state write preserves the original error and reports it', async () => {
+  const api = new FakeApi({});
+  const discovery = new FakeDiscovery(
+    { status: 'picked', directory: {} },
+    { status: 'completed', result: discoveryResult(5) }
+  );
+  // Persist the successful "discovered" record, then reject the failed write.
+  const failing = rejectingStore((session) => session.status === 'failed');
+  const watcher = watchUnhandled();
+  try {
+    const { deps } = makeDeps(api, discovery, {
+      store: failing.store,
+      limits: { maxFiles: 3, maxBytesPerFile: LIMITS.maxBytesPerFile, maxTotalBytes: LIMITS.maxTotalBytes },
+    });
+    const controller = new ScanController(deps);
+    const result = await controller.start();
+
+    await new Promise((resolve) => setImmediate(resolve));
+
+    // Original operation error is preserved as the code.
+    assert.equal(result.session?.status, 'failed');
+    assert.equal(result.session?.error?.code, 'limit_exceeded');
+    // Persistence failure is reported without hiding the original message.
+    assert.match(result.session?.error?.message ?? '', /limit of 3/);
+    assert.match(result.session?.error?.message ?? '', /could not be saved/);
+    assert.equal(api.createScanCalls, 0);
+
+    // The last successfully persisted record is still the discovered session.
+    const persisted = failing.peek();
+    assert.ok(persisted);
+    assert.equal(persisted.status, 'discovered');
+
+    assert.deepEqual(watcher.events, [], 'no unhandled rejection');
+  } finally {
+    watcher.stop();
+  }
 });
 
 /* -------------------------------------------------------------------------- */
