@@ -1,3 +1,4 @@
+
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -5,10 +6,22 @@ from pathlib import Path
 from app.scanner.metadata import FileMetadata
 
 
+class _ClosingSQLiteConnection(sqlite3.Connection):
+    """SQLite connection that also closes when used in a ``with`` block.
+
+    The standard sqlite3 connection context manager commits or rolls back,
+    but does not close the connection. Closing here prevents file locks on
+    Windows when temporary database files are cleaned up.
+    """
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        try:
+            return super().__exit__(exc_type, exc_value, traceback)
+        finally:
+            self.close()
+
+
 class Database:
-    """
-    Handles SQLite database operations for Digital Junk AI.
-    """
 
     def __init__(
         self,
@@ -16,7 +29,6 @@ class Database:
     ):
         self.database_path = Path(database_path)
 
-        # Make sure the parent directory exists.
         self.database_path.parent.mkdir(
             parents=True,
             exist_ok=True,
@@ -26,14 +38,13 @@ class Database:
     # CONNECTION
     # ==================================================
 
-    def get_connection(self) -> sqlite3.Connection:
-        """
-        Create and return a SQLite database connection.
-        """
+    def get_connection(self):
 
         connection = sqlite3.connect(
-            self.database_path
+            self.database_path,
+            factory=_ClosingSQLiteConnection,
         )
+        connection.row_factory = sqlite3.Row
 
         connection.execute(
             "PRAGMA foreign_keys = ON"
@@ -42,25 +53,27 @@ class Database:
         return connection
 
     # ==================================================
-    # DATABASE INITIALIZATION
+    # INITIALIZE DATABASE
     # ==================================================
 
-    def initialize(self) -> None:
-        """
-        Create the core database tables if they do not exist.
-        """
+    def initialize(self):
+
+        # --------------------------------------------------
+        # CREATE BASE TABLES
+        # --------------------------------------------------
 
         with self.get_connection() as connection:
 
             cursor = connection.cursor()
 
-            # ==================================================
+            # ----------------------------------------------
             # SCANS TABLE
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS scans (
+
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
                     directory_path TEXT NOT NULL,
@@ -80,24 +93,27 @@ class Database:
                 """
             )
 
-            # ==================================================
+            # ----------------------------------------------
             # FILES TABLE
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS files (
+
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
                     scan_id INTEGER NOT NULL,
 
-                    file_name TEXT NOT NULL,
-
                     file_path TEXT NOT NULL,
+
+                    file_name TEXT NOT NULL,
 
                     extension TEXT,
 
-                    size_bytes INTEGER NOT NULL,
+                    category TEXT,
+
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
 
                     created_at TEXT,
 
@@ -116,16 +132,64 @@ class Database:
 
             connection.commit()
 
+        # --------------------------------------------------
+        # MIGRATIONS
+        # --------------------------------------------------
+
+        self.migrate_scan_statistics()
+
+        self.migrate_scan_status()
+
+        self.migrate_file_category()
+
+        self.migrate_duplicate_tables()
+
+        self.migrate_near_duplicate_tables()
+
+        self.migrate_file_contents()
+
+        # --------------------------------------------------
+        # INDEXES
+        # --------------------------------------------------
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_files_scan_id
+                ON files(scan_id)
+                """
+            )
+
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_files_extension
+                ON files(extension)
+                """
+            )
+
+            cursor.execute(
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_files_category
+                ON files(category)
+                """
+            )
+
+            connection.commit()
+
     # ==================================================
-    # SCAN STATISTICS MIGRATION
+    # SCAN STATUS MIGRATION
     # ==================================================
 
-    def migrate_scan_statistics(self) -> None:
+    def migrate_scan_status(self) -> None:
         """
-        Add scan statistics columns if they are missing.
-
-        This keeps older databases compatible with the
-        current application.
+        Add the status column to the scans table
+        for databases created with an older schema.
         """
 
         with self.get_connection() as connection:
@@ -143,43 +207,106 @@ class Database:
                 for row in cursor.fetchall()
             }
 
-            if "files_found" not in columns:
+            if "status" not in columns:
 
                 cursor.execute(
                     """
                     ALTER TABLE scans
-                    ADD COLUMN files_found
-                    INTEGER NOT NULL DEFAULT 0
+                    ADD COLUMN status
+                    TEXT NOT NULL DEFAULT 'completed'
                     """
                 )
 
-            if "files_processed" not in columns:
+            connection.commit()
+
+    # ==================================================
+    # SCAN STATISTICS MIGRATION
+    # ==================================================
+
+    def migrate_scan_statistics(self) -> None:
+        """
+        Add scan statistics columns to older databases
+        if they do not already exist.
+        """
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                PRAGMA table_info(scans)
+                """
+            )
+
+            columns = {
+                row[1]
+                for row in cursor.fetchall()
+            }
+
+            required_columns = {
+                "files_found": (
+                    "INTEGER NOT NULL DEFAULT 0"
+                ),
+                "files_processed": (
+                    "INTEGER NOT NULL DEFAULT 0"
+                ),
+                "files_failed": (
+                    "INTEGER NOT NULL DEFAULT 0"
+                ),
+                "total_size_bytes": (
+                    "INTEGER NOT NULL DEFAULT 0"
+                ),
+            }
+
+            for (
+                column_name,
+                column_definition,
+            ) in required_columns.items():
+
+                if column_name not in columns:
+
+                    cursor.execute(
+                        f"""
+                        ALTER TABLE scans
+                        ADD COLUMN {column_name}
+                        {column_definition}
+                        """
+                    )
+
+            connection.commit()
+
+    # ==================================================
+    # FILE CATEGORY MIGRATION
+    # ==================================================
+
+    def migrate_file_category(self) -> None:
+        """
+        Add the category column to the files table
+        for databases created with an older schema.
+        """
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                PRAGMA table_info(files)
+                """
+            )
+
+            columns = {
+                row[1]
+                for row in cursor.fetchall()
+            }
+
+            if "category" not in columns:
 
                 cursor.execute(
                     """
-                    ALTER TABLE scans
-                    ADD COLUMN files_processed
-                    INTEGER NOT NULL DEFAULT 0
-                    """
-                )
-
-            if "files_failed" not in columns:
-
-                cursor.execute(
-                    """
-                    ALTER TABLE scans
-                    ADD COLUMN files_failed
-                    INTEGER NOT NULL DEFAULT 0
-                    """
-                )
-
-            if "total_size_bytes" not in columns:
-
-                cursor.execute(
-                    """
-                    ALTER TABLE scans
-                    ADD COLUMN total_size_bytes
-                    INTEGER NOT NULL DEFAULT 0
+                    ALTER TABLE files
+                    ADD COLUMN category TEXT
                     """
                 )
 
@@ -191,22 +318,22 @@ class Database:
 
     def migrate_duplicate_tables(self) -> None:
         """
-        Create duplicate detection tables if they do not exist.
-
-        Existing scan and file data is preserved.
+        Create exact duplicate detection tables
+        if they do not already exist.
         """
 
         with self.get_connection() as connection:
 
             cursor = connection.cursor()
 
-            # ==================================================
+            # ----------------------------------------------
             # DUPLICATE GROUPS
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS duplicate_groups (
+
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
                     scan_id INTEGER NOT NULL,
@@ -215,9 +342,11 @@ class Database:
 
                     file_count INTEGER NOT NULL,
 
-                    total_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    total_size_bytes
+                        INTEGER NOT NULL DEFAULT 0,
 
-                    duplicate_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    duplicate_size_bytes
+                        INTEGER NOT NULL DEFAULT 0,
 
                     created_at TEXT NOT NULL,
 
@@ -228,13 +357,14 @@ class Database:
                 """
             )
 
-            # ==================================================
+            # ----------------------------------------------
             # DUPLICATE FILES
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
                 CREATE TABLE IF NOT EXISTS duplicate_files (
+
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
                     duplicate_group_id INTEGER NOT NULL,
@@ -243,7 +373,8 @@ class Database:
 
                     file_path TEXT NOT NULL,
 
-                    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    file_size_bytes
+                        INTEGER NOT NULL DEFAULT 0,
 
                     FOREIGN KEY (duplicate_group_id)
                         REFERENCES duplicate_groups(id)
@@ -256,9 +387,9 @@ class Database:
                 """
             )
 
-            # ==================================================
+            # ----------------------------------------------
             # INDEXES
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
@@ -280,7 +411,9 @@ class Database:
                 """
                 CREATE INDEX IF NOT EXISTS
                 idx_duplicate_files_group_id
-                ON duplicate_files(duplicate_group_id)
+                ON duplicate_files(
+                    duplicate_group_id
+                )
                 """
             )
 
@@ -292,8 +425,8 @@ class Database:
 
     def migrate_near_duplicate_tables(self) -> None:
         """
-        Create near-duplicate detection tables if they
-        do not already exist.
+        Create and migrate near-duplicate detection
+        tables.
 
         Near duplicates are visually similar images
         detected using perceptual hashing.
@@ -303,13 +436,15 @@ class Database:
 
             cursor = connection.cursor()
 
-            # ==================================================
+            # ----------------------------------------------
             # NEAR-DUPLICATE GROUPS
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
-                CREATE TABLE IF NOT EXISTS near_duplicate_groups (
+                CREATE TABLE IF NOT EXISTS
+                near_duplicate_groups (
+
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
                     scan_id INTEGER NOT NULL,
@@ -318,11 +453,14 @@ class Database:
 
                     file_count INTEGER NOT NULL,
 
-                    total_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    total_size_bytes
+                        INTEGER NOT NULL DEFAULT 0,
 
-                    duplicate_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    duplicate_size_bytes
+                        INTEGER NOT NULL DEFAULT 0,
 
-                    similarity_threshold INTEGER NOT NULL,
+                    similarity_threshold
+                        INTEGER NOT NULL,
 
                     created_at TEXT NOT NULL,
 
@@ -333,26 +471,35 @@ class Database:
                 """
             )
 
-            # ==================================================
+            # ----------------------------------------------
             # NEAR-DUPLICATE FILES
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
-                CREATE TABLE IF NOT EXISTS near_duplicate_files (
+                CREATE TABLE IF NOT EXISTS
+                near_duplicate_files (
+
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
 
-                    near_duplicate_group_id INTEGER NOT NULL,
+                    near_duplicate_group_id
+                        INTEGER NOT NULL,
 
                     file_id INTEGER NOT NULL,
 
                     file_path TEXT NOT NULL,
 
-                    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    file_size_bytes
+                        INTEGER NOT NULL DEFAULT 0,
 
                     perceptual_hash TEXT NOT NULL,
 
-                    FOREIGN KEY (near_duplicate_group_id)
+                    similarity_distance
+                        INTEGER NOT NULL DEFAULT 0,
+
+                    FOREIGN KEY (
+                        near_duplicate_group_id
+                    )
                         REFERENCES near_duplicate_groups(id)
                         ON DELETE CASCADE,
 
@@ -363,9 +510,36 @@ class Database:
                 """
             )
 
-            # ==================================================
+            # ----------------------------------------------
+            # MIGRATE EXISTING DATABASE
+            # ----------------------------------------------
+
+            cursor.execute(
+                """
+                PRAGMA table_info(
+                    near_duplicate_files
+                )
+                """
+            )
+
+            columns = {
+                row[1]
+                for row in cursor.fetchall()
+            }
+
+            if "similarity_distance" not in columns:
+
+                cursor.execute(
+                    """
+                    ALTER TABLE near_duplicate_files
+                    ADD COLUMN similarity_distance
+                    INTEGER NOT NULL DEFAULT 0
+                    """
+                )
+
+            # ----------------------------------------------
             # INDEXES
-            # ==================================================
+            # ----------------------------------------------
 
             cursor.execute(
                 """
@@ -405,12 +579,6 @@ class Database:
         self,
         directory_path: str,
     ) -> int:
-        """
-        Create a new scan record.
-
-        Returns:
-            ID of the newly created scan.
-        """
 
         started_at = datetime.now().isoformat()
 
@@ -422,13 +590,15 @@ class Database:
                 """
                 INSERT INTO scans (
                     directory_path,
-                    started_at
+                    started_at,
+                    status
                 )
-                VALUES (?, ?)
+                VALUES (?, ?, ?)
                 """,
                 (
                     directory_path,
                     started_at,
+                    "running",
                 ),
             )
 
@@ -439,70 +609,13 @@ class Database:
         return scan_id
 
     # ==================================================
-    # SAVE FILE
-    # ==================================================
-
-    def save_file(
-        self,
-        scan_id: int,
-        metadata: FileMetadata,
-    ) -> int:
-        """
-        Save extracted file metadata.
-
-        Returns:
-            ID of the newly inserted file.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                INSERT INTO files (
-                    scan_id,
-                    file_name,
-                    file_path,
-                    extension,
-                    size_bytes,
-                    created_at,
-                    modified_at,
-                    accessed_at,
-                    mime_type
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    scan_id,
-                    metadata.file_name,
-                    metadata.file_path,
-                    metadata.extension,
-                    metadata.size_bytes,
-                    metadata.created_at,
-                    metadata.modified_at,
-                    metadata.accessed_at,
-                    metadata.mime_type,
-                ),
-            )
-
-            file_id = cursor.lastrowid
-
-            connection.commit()
-
-        return file_id
-
-    # ==================================================
     # COMPLETE SCAN
     # ==================================================
 
     def complete_scan(
         self,
         scan_id: int,
-    ) -> None:
-        """
-        Mark a scan as completed.
-        """
+    ):
 
         completed_at = datetime.now().isoformat()
 
@@ -513,11 +626,13 @@ class Database:
             cursor.execute(
                 """
                 UPDATE scans
-                SET completed_at = ?
+                SET completed_at = ?,
+                    status = ?
                 WHERE id = ?
                 """,
                 (
                     completed_at,
+                    "completed",
                     scan_id,
                 ),
             )
@@ -535,10 +650,7 @@ class Database:
         files_processed: int,
         files_failed: int,
         total_size_bytes: int,
-    ) -> None:
-        """
-        Update statistics for a scan.
-        """
+    ):
 
         with self.get_connection() as connection:
 
@@ -547,8 +659,7 @@ class Database:
             cursor.execute(
                 """
                 UPDATE scans
-                SET
-                    files_found = ?,
+                SET files_found = ?,
                     files_processed = ?,
                     files_failed = ?,
                     total_size_bytes = ?
@@ -566,61 +677,14 @@ class Database:
             connection.commit()
 
     # ==================================================
-    # SCAN HISTORY
+    # SAVE FILE
     # ==================================================
 
-    def get_scan_history(self) -> list[dict]:
-        """
-        Return all scans, newest first.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    id,
-                    directory_path,
-                    started_at,
-                    completed_at,
-                    files_found,
-                    files_processed,
-                    files_failed,
-                    total_size_bytes
-                FROM scans
-                ORDER BY id DESC
-                """
-            )
-
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "id": row[0],
-                "directory_path": row[1],
-                "started_at": row[2],
-                "completed_at": row[3],
-                "files_found": row[4],
-                "files_processed": row[5],
-                "files_failed": row[6],
-                "total_size_bytes": row[7],
-            }
-            for row in rows
-        ]
-
-    # ==================================================
-    # GET SCAN BY ID
-    # ==================================================
-
-    def get_scan_by_id(
+    def save_file(
         self,
         scan_id: int,
-    ) -> dict | None:
-        """
-        Return a scan by ID.
-        """
+        metadata: FileMetadata,
+    ) -> int:
 
         with self.get_connection() as connection:
 
@@ -628,545 +692,39 @@ class Database:
 
             cursor.execute(
                 """
-                SELECT
-                    id,
-                    directory_path,
-                    started_at,
-                    completed_at,
-                    files_found,
-                    files_processed,
-                    files_failed,
-                    total_size_bytes
-                FROM scans
-                WHERE id = ?
-                """,
-                (scan_id,),
-            )
-
-            row = cursor.fetchone()
-
-        if row is None:
-            return None
-
-        return {
-            "id": row[0],
-            "directory_path": row[1],
-            "started_at": row[2],
-            "completed_at": row[3],
-            "files_found": row[4],
-            "files_processed": row[5],
-            "files_failed": row[6],
-            "total_size_bytes": row[7],
-        }
-
-    # ==================================================
-    # GET FILES BY SCAN
-    # ==================================================
-
-    def get_files_by_scan(
-        self,
-        scan_id: int,
-    ) -> list[dict]:
-        """
-        Return all files belonging to a scan.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    id,
+                INSERT INTO files (
                     scan_id,
-                    file_name,
                     file_path,
+                    file_name,
                     extension,
+                    category,
                     size_bytes,
                     created_at,
                     modified_at,
                     accessed_at,
                     mime_type
-                FROM files
-                WHERE scan_id = ?
-                ORDER BY id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (scan_id,),
-            )
-
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "id": row[0],
-                "scan_id": row[1],
-                "file_name": row[2],
-                "file_path": row[3],
-                "extension": row[4],
-                "size_bytes": row[5],
-                "created_at": row[6],
-                "modified_at": row[7],
-                "accessed_at": row[8],
-                "mime_type": row[9],
-            }
-            for row in rows
-        ]
-
-    # ==================================================
-    # LATEST SCAN
-    # ==================================================
-
-    def get_latest_scan(self) -> dict | None:
-        """
-        Return the most recent scan.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    id,
-                    directory_path,
-                    started_at,
-                    completed_at,
-                    files_found,
-                    files_processed,
-                    files_failed,
-                    total_size_bytes
-                FROM scans
-                ORDER BY id DESC
-                LIMIT 1
-                """
-            )
-
-            row = cursor.fetchone()
-
-        if row is None:
-            return None
-
-        return {
-            "id": row[0],
-            "directory_path": row[1],
-            "started_at": row[2],
-            "completed_at": row[3],
-            "files_found": row[4],
-            "files_processed": row[5],
-            "files_failed": row[6],
-            "total_size_bytes": row[7],
-        }
-
-    # ==================================================
-    # STORAGE SUMMARY
-    # ==================================================
-
-    def get_storage_summary(self) -> dict:
-        """
-        Return total file count and storage usage.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_files,
-                    COALESCE(
-                        SUM(size_bytes),
-                        0
-                    ) AS total_size_bytes
-                FROM files
-                """
-            )
-
-            row = cursor.fetchone()
-
-        return {
-            "total_files": row[0],
-            "total_size_bytes": row[1],
-        }
-
-    # ==================================================
-    # STORAGE BY EXTENSION
-    # ==================================================
-
-    def get_storage_by_extension(
-        self,
-    ) -> list[dict]:
-        """
-        Return storage grouped by extension.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    extension,
-                    COUNT(*) AS file_count,
-                    COALESCE(
-                        SUM(size_bytes),
-                        0
-                    ) AS total_size_bytes
-                FROM files
-                GROUP BY extension
-                ORDER BY total_size_bytes DESC
-                """
-            )
-
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "extension": row[0],
-                "file_count": row[1],
-                "total_size_bytes": row[2],
-            }
-            for row in rows
-        ]
-
-    # ==================================================
-    # STORAGE BY CATEGORY
-    # ==================================================
-
-    def get_storage_by_category(
-        self,
-    ) -> list[dict]:
-        """
-        Return storage grouped into user-friendly categories.
-        """
-
-        category_map = {
-            ".jpg": "Images",
-            ".jpeg": "Images",
-            ".png": "Images",
-            ".webp": "Images",
-            ".docx": "Documents",
-            ".txt": "Documents",
-            ".csv": "Documents",
-            ".xlsx": "Documents",
-            ".pdf": "PDFs",
-        }
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    extension,
-                    COUNT(*) AS file_count,
-                    COALESCE(
-                        SUM(size_bytes),
-                        0
-                    ) AS total_size_bytes
-                FROM files
-                GROUP BY extension
-                ORDER BY total_size_bytes DESC
-                """
-            )
-
-            rows = cursor.fetchall()
-
-        categories = {}
-
-        for row in rows:
-
-            extension = row[0]
-
-            file_count = row[1]
-
-            total_size_bytes = row[2]
-
-            category = category_map.get(
-                extension.lower()
-                if extension
-                else "",
-                "Other",
-            )
-
-            if category not in categories:
-
-                categories[category] = {
-                    "category": category,
-                    "file_count": 0,
-                    "total_size_bytes": 0,
-                }
-
-            categories[category][
-                "file_count"
-            ] += file_count
-
-            categories[category][
-                "total_size_bytes"
-            ] += total_size_bytes
-
-        return sorted(
-            categories.values(),
-            key=lambda item: item[
-                "total_size_bytes"
-            ],
-            reverse=True,
-        )
-
-    # ==================================================
-    # LARGEST FILES
-    # ==================================================
-
-    def get_largest_files(
-        self,
-        limit: int = 10,
-    ) -> list[dict]:
-        """
-        Return the largest files.
-        """
-
-        if limit <= 0:
-            return []
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    id,
+                (
                     scan_id,
-                    file_name,
-                    file_path,
-                    extension,
-                    size_bytes,
-                    created_at,
-                    modified_at,
-                    accessed_at,
-                    mime_type
-                FROM files
-                ORDER BY size_bytes DESC
-                LIMIT ?
-                """,
-                (limit,),
+                    metadata.file_path,
+                    metadata.file_name,
+                    metadata.extension,
+                    None,
+                    metadata.size_bytes,
+                    metadata.created_at.isoformat(),
+                    metadata.modified_at.isoformat(),
+                    metadata.accessed_at.isoformat(),
+                    metadata.mime_type,
+                ),
             )
 
-            rows = cursor.fetchall()
+            file_id = cursor.lastrowid
 
-        return [
-            {
-                "id": row[0],
-                "scan_id": row[1],
-                "file_name": row[2],
-                "file_path": row[3],
-                "extension": row[4],
-                "size_bytes": row[5],
-                "created_at": row[6],
-                "modified_at": row[7],
-                "accessed_at": row[8],
-                "mime_type": row[9],
-            }
-            for row in rows
-        ]
+            connection.commit()
 
-    # ==================================================
-    # LATEST SCAN STORAGE SUMMARY
-    # ==================================================
-
-    def get_latest_scan_storage_summary(
-        self,
-    ) -> dict:
-        """
-        Return storage summary for the latest scan.
-        """
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    COUNT(*) AS total_files,
-                    COALESCE(
-                        SUM(size_bytes),
-                        0
-                    )
-                FROM files
-                WHERE scan_id = (
-                    SELECT id
-                    FROM scans
-                    ORDER BY id DESC
-                    LIMIT 1
-                )
-                """
-            )
-
-            row = cursor.fetchone()
-
-        return {
-            "total_files": row[0],
-            "total_size_bytes": row[1],
-        }
-
-    # ==================================================
-    # LATEST SCAN STORAGE BY CATEGORY
-    # ==================================================
-
-    def get_latest_scan_storage_by_category(
-        self,
-    ) -> list[dict]:
-        """
-        Return category storage for the latest scan.
-        """
-
-        category_map = {
-            ".jpg": "Images",
-            ".jpeg": "Images",
-            ".png": "Images",
-            ".webp": "Images",
-            ".docx": "Documents",
-            ".txt": "Documents",
-            ".csv": "Documents",
-            ".xlsx": "Documents",
-            ".pdf": "PDFs",
-        }
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    extension,
-                    COUNT(*) AS file_count,
-                    COALESCE(
-                        SUM(size_bytes),
-                        0
-                    ) AS total_size_bytes
-                FROM files
-                WHERE scan_id = (
-                    SELECT id
-                    FROM scans
-                    ORDER BY id DESC
-                    LIMIT 1
-                )
-                GROUP BY extension
-                ORDER BY total_size_bytes DESC
-                """
-            )
-
-            rows = cursor.fetchall()
-
-        categories = {}
-
-        for row in rows:
-
-            extension = row[0]
-
-            file_count = row[1]
-
-            total_size_bytes = row[2]
-
-            category = category_map.get(
-                extension.lower()
-                if extension
-                else "",
-                "Other",
-            )
-
-            if category not in categories:
-
-                categories[category] = {
-                    "category": category,
-                    "file_count": 0,
-                    "total_size_bytes": 0,
-                }
-
-            categories[category][
-                "file_count"
-            ] += file_count
-
-            categories[category][
-                "total_size_bytes"
-            ] += total_size_bytes
-
-        return sorted(
-            categories.values(),
-            key=lambda item: item[
-                "total_size_bytes"
-            ],
-            reverse=True,
-        )
-
-    # ==================================================
-    # LATEST SCAN LARGEST FILES
-    # ==================================================
-
-    def get_latest_scan_largest_files(
-        self,
-        limit: int = 10,
-    ) -> list[dict]:
-        """
-        Return largest files from the latest scan.
-        """
-
-        if limit <= 0:
-            return []
-
-        with self.get_connection() as connection:
-
-            cursor = connection.cursor()
-
-            cursor.execute(
-                """
-                SELECT
-                    id,
-                    scan_id,
-                    file_name,
-                    file_path,
-                    extension,
-                    size_bytes,
-                    created_at,
-                    modified_at,
-                    accessed_at,
-                    mime_type
-                FROM files
-                WHERE scan_id = (
-                    SELECT id
-                    FROM scans
-                    ORDER BY id DESC
-                    LIMIT 1
-                )
-                ORDER BY size_bytes DESC
-                LIMIT ?
-                """,
-                (limit,),
-            )
-
-            rows = cursor.fetchall()
-
-        return [
-            {
-                "id": row[0],
-                "scan_id": row[1],
-                "file_name": row[2],
-                "file_path": row[3],
-                "extension": row[4],
-                "size_bytes": row[5],
-                "created_at": row[6],
-                "modified_at": row[7],
-                "accessed_at": row[8],
-                "mime_type": row[9],
-            }
-            for row in rows
-        ]
+        return file_id
 
     # ==================================================
     # SAVE DUPLICATE GROUP
@@ -1180,9 +738,6 @@ class Database:
         total_size_bytes: int,
         duplicate_size_bytes: int,
     ) -> int:
-        """
-        Save a duplicate group and return its database ID.
-        """
 
         created_at = datetime.now().isoformat()
 
@@ -1212,11 +767,11 @@ class Database:
                 ),
             )
 
-            duplicate_group_id = cursor.lastrowid
+            group_id = cursor.lastrowid
 
             connection.commit()
 
-        return duplicate_group_id
+        return group_id
 
     # ==================================================
     # SAVE DUPLICATE FILE
@@ -1229,9 +784,6 @@ class Database:
         file_path: str,
         file_size_bytes: int,
     ) -> int:
-        """
-        Save a file belonging to a duplicate group.
-        """
 
         with self.get_connection() as connection:
 
@@ -1274,9 +826,12 @@ class Database:
         duplicate_size_bytes: int,
         similarity_threshold: int,
     ) -> int:
-        """
-        Save a near-duplicate group and return its database ID.
-        """
+
+        if similarity_threshold < 0:
+
+            raise ValueError(
+                "Similarity threshold cannot be negative."
+            )
 
         created_at = datetime.now().isoformat()
 
@@ -1308,11 +863,11 @@ class Database:
                 ),
             )
 
-            near_duplicate_group_id = cursor.lastrowid
+            group_id = cursor.lastrowid
 
             connection.commit()
 
-        return near_duplicate_group_id
+        return group_id
 
     # ==================================================
     # SAVE NEAR-DUPLICATE FILE
@@ -1325,10 +880,14 @@ class Database:
         file_path: str,
         file_size_bytes: int,
         perceptual_hash: str,
+        similarity_distance: int = 0,
     ) -> int:
-        """
-        Save a file belonging to a near-duplicate group.
-        """
+
+        if similarity_distance < 0:
+
+            raise ValueError(
+                "Similarity distance cannot be negative."
+            )
 
         with self.get_connection() as connection:
 
@@ -1341,9 +900,10 @@ class Database:
                     file_id,
                     file_path,
                     file_size_bytes,
-                    perceptual_hash
+                    perceptual_hash,
+                    similarity_distance
                 )
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?)
                 """,
                 (
                     near_duplicate_group_id,
@@ -1351,6 +911,7 @@ class Database:
                     file_path,
                     file_size_bytes,
                     perceptual_hash,
+                    similarity_distance,
                 ),
             )
 
@@ -1359,3 +920,878 @@ class Database:
             connection.commit()
 
         return near_duplicate_file_id
+
+    # ==================================================
+    # SCAN HISTORY
+    # ==================================================
+
+    def get_scan_history(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    directory_path,
+                    started_at,
+                    completed_at,
+                    files_found,
+                    files_processed,
+                    files_failed,
+                    total_size_bytes,
+                    status
+                FROM scans
+                ORDER BY started_at DESC
+                """
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # GET SCAN BY ID
+    # ==================================================
+
+    def get_scan_by_id(
+        self,
+        scan_id: int,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    directory_path,
+                    started_at,
+                    completed_at,
+                    files_found,
+                    files_processed,
+                    files_failed,
+                    total_size_bytes,
+                    status
+                FROM scans
+                WHERE id = ?
+                """,
+                (scan_id,),
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    # ==================================================
+    # GET LATEST SCAN
+    # ==================================================
+
+    def get_latest_scan(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    directory_path,
+                    started_at,
+                    completed_at,
+                    files_found,
+                    files_processed,
+                    files_failed,
+                    total_size_bytes,
+                    status
+                FROM scans
+                ORDER BY started_at DESC
+                LIMIT 1
+                """
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    # ==================================================
+    # GET FILES BY SCAN
+    # ==================================================
+
+    def get_files_by_scan(
+        self,
+        scan_id: int,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    file_path,
+                    file_name,
+                    extension,
+                    category,
+                    size_bytes,
+                    created_at,
+                    modified_at,
+                    accessed_at,
+                    mime_type
+                FROM files
+                WHERE scan_id = ?
+                ORDER BY file_path
+                """,
+                (scan_id,),
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # STORAGE SUMMARY
+    # ==================================================
+
+    def get_storage_summary(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_files,
+                    COALESCE(
+                        SUM(size_bytes),
+                        0
+                    ) AS total_size_bytes
+                FROM files
+                """
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    # ==================================================
+    # STORAGE BY EXTENSION
+    # ==================================================
+
+    def get_storage_by_extension(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    extension,
+                    COUNT(*) AS file_count,
+                    COALESCE(
+                        SUM(size_bytes),
+                        0
+                    ) AS total_size_bytes
+                FROM files
+                GROUP BY extension
+                ORDER BY total_size_bytes DESC
+                """
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # STORAGE BY CATEGORY
+    # ==================================================
+
+    def get_storage_by_category(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    category,
+                    COUNT(*) AS file_count,
+                    COALESCE(
+                        SUM(size_bytes),
+                        0
+                    ) AS total_size_bytes
+                FROM files
+                GROUP BY category
+                ORDER BY total_size_bytes DESC
+                """
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # LARGEST FILES
+    # ==================================================
+
+    def get_largest_files(
+        self,
+        limit: int = 10,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    file_path,
+                    file_name,
+                    extension,
+                    category,
+                    size_bytes
+                FROM files
+                ORDER BY size_bytes DESC
+                LIMIT ?
+                """,
+                (limit,),
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # LATEST SCAN STORAGE SUMMARY
+    # ==================================================
+
+    def get_latest_scan_storage_summary(self):
+
+        latest_scan = self.get_latest_scan()
+
+        if latest_scan is None:
+            return None
+
+        scan_id = latest_scan[0]
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    COUNT(*),
+                    COALESCE(
+                        SUM(size_bytes),
+                        0
+                    )
+                FROM files
+                WHERE scan_id = ?
+                """,
+                (scan_id,),
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    # ==================================================
+    # LATEST SCAN STORAGE BY CATEGORY
+    # ==================================================
+
+    def get_latest_scan_storage_by_category(self):
+
+        latest_scan = self.get_latest_scan()
+
+        if latest_scan is None:
+            return []
+
+        scan_id = latest_scan[0]
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    category,
+                    COUNT(*),
+                    COALESCE(
+                        SUM(size_bytes),
+                        0
+                    )
+                FROM files
+                WHERE scan_id = ?
+                GROUP BY category
+                ORDER BY SUM(size_bytes) DESC
+                """,
+                (scan_id,),
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # LATEST SCAN LARGEST FILES
+    # ==================================================
+
+    def get_latest_scan_largest_files(
+        self,
+        limit: int = 10,
+    ):
+
+        latest_scan = self.get_latest_scan()
+
+        if latest_scan is None:
+            return []
+
+        scan_id = latest_scan[0]
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    file_path,
+                    file_name,
+                    extension,
+                    category,
+                    size_bytes
+                FROM files
+                WHERE scan_id = ?
+                ORDER BY size_bytes DESC
+                LIMIT ?
+                """,
+                (
+                    scan_id,
+                    limit,
+                ),
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # DUPLICATE GROUPS
+    # ==================================================
+
+    def get_duplicate_groups(
+        self,
+        scan_id: int | None = None,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            if scan_id is None:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        file_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes,
+                        created_at
+                    FROM duplicate_groups
+                    ORDER BY duplicate_size_bytes DESC
+                    """
+                )
+
+            else:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        file_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes,
+                        created_at
+                    FROM duplicate_groups
+                    WHERE scan_id = ?
+                    ORDER BY duplicate_size_bytes DESC
+                    """,
+                    (scan_id,),
+                )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # DUPLICATE GROUP FILES
+    # ==================================================
+
+    def get_duplicate_group_files(
+        self,
+        duplicate_group_id: int,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    duplicate_group_id,
+                    file_id,
+                    file_path,
+                    file_size_bytes
+                FROM duplicate_files
+                WHERE duplicate_group_id = ?
+                ORDER BY file_path
+                """,
+                (duplicate_group_id,),
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # NEAR-DUPLICATE GROUPS
+    # ==================================================
+
+    def get_near_duplicate_groups(
+        self,
+        scan_id: int | None = None,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            if scan_id is None:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        representative_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes,
+                        similarity_threshold,
+                        created_at
+                    FROM near_duplicate_groups
+                    ORDER BY duplicate_size_bytes DESC
+                    """
+                )
+
+            else:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        representative_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes,
+                        similarity_threshold,
+                        created_at
+                    FROM near_duplicate_groups
+                    WHERE scan_id = ?
+                    ORDER BY duplicate_size_bytes DESC
+                    """,
+                    (scan_id,),
+                )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # NEAR-DUPLICATE GROUP FILES
+    # ==================================================
+
+    def get_near_duplicate_group_files(
+        self,
+        near_duplicate_group_id: int,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    id,
+                    near_duplicate_group_id,
+                    file_id,
+                    file_path,
+                    file_size_bytes,
+                    perceptual_hash,
+                    similarity_distance
+                FROM near_duplicate_files
+                WHERE near_duplicate_group_id = ?
+                ORDER BY similarity_distance ASC
+                """,
+                (near_duplicate_group_id,),
+            )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # DUPLICATE SUMMARY
+    # ==================================================
+
+    def get_duplicate_summary(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT id),
+                    COALESCE(
+                        SUM(file_count),
+                        0
+                    ),
+                    COALESCE(
+                        SUM(duplicate_size_bytes),
+                        0
+                    )
+                FROM duplicate_groups
+                """
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    # ==================================================
+    # NEAR-DUPLICATE SUMMARY
+    # ==================================================
+
+    def get_near_duplicate_summary(self):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT id),
+                    COALESCE(
+                        SUM(file_count),
+                        0
+                    ),
+                    COALESCE(
+                        SUM(duplicate_size_bytes),
+                        0
+                    )
+                FROM near_duplicate_groups
+                """
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    def get_near_duplicate_summary_by_scan(self, scan_id: int):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            cursor.execute(
+                """
+                SELECT
+                    COUNT(DISTINCT id),
+                    COALESCE(
+                        SUM(file_count),
+                        0
+                    ),
+                    COALESCE(
+                        SUM(duplicate_size_bytes),
+                        0
+                    )
+                FROM near_duplicate_groups
+                WHERE scan_id = ?
+                """,
+                (scan_id,),
+            )
+
+            row = cursor.fetchone()
+
+        return row
+
+    # ==================================================
+    # LARGEST DUPLICATE GROUPS
+    # ==================================================
+
+    def get_largest_duplicate_groups(
+        self,
+        limit: int = 10,
+        scan_id: int | None = None,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            if scan_id is None:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        file_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes
+                    FROM duplicate_groups
+                    ORDER BY duplicate_size_bytes DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                )
+
+            else:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        file_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes
+                    FROM duplicate_groups
+                    WHERE scan_id = ?
+                    ORDER BY duplicate_size_bytes DESC
+                    LIMIT ?
+                    """,
+                    (
+                        scan_id,
+                        limit,
+                    ),
+                )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # LARGEST NEAR-DUPLICATE GROUPS
+    # ==================================================
+
+    def get_largest_near_duplicate_groups(
+        self,
+        limit: int = 10,
+        scan_id: int | None = None,
+    ):
+
+        with self.get_connection() as connection:
+
+            cursor = connection.cursor()
+
+            if scan_id is None:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        representative_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes,
+                        similarity_threshold
+                    FROM near_duplicate_groups
+                    ORDER BY duplicate_size_bytes DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                )
+
+            else:
+
+                cursor.execute(
+                    """
+                    SELECT
+                        id,
+                        scan_id,
+                        representative_hash,
+                        file_count,
+                        total_size_bytes,
+                        duplicate_size_bytes,
+                        similarity_threshold
+                    FROM near_duplicate_groups
+                    WHERE scan_id = ?
+                    ORDER BY duplicate_size_bytes DESC
+                    LIMIT ?
+                    """,
+                    (
+                        scan_id,
+                        limit,
+                    ),
+                )
+
+            rows = cursor.fetchall()
+
+        return rows
+
+    # ==================================================
+    # FILE CONTENTS MIGRATION
+    # ==================================================
+
+    def migrate_file_contents(self) -> None:
+        """Create storage for extracted file content."""
+
+        with self.get_connection() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS file_contents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    file_id INTEGER NOT NULL UNIQUE,
+                    file_type TEXT NOT NULL,
+                    extracted_text TEXT NOT NULL DEFAULT '',
+                    character_count INTEGER NOT NULL DEFAULT 0,
+                    word_count INTEGER NOT NULL DEFAULT 0,
+                    extraction_method TEXT NOT NULL,
+                    extraction_status TEXT NOT NULL,
+                    error_message TEXT,
+                    extracted_at TEXT NOT NULL,
+                    FOREIGN KEY (file_id)
+                        REFERENCES files(id)
+                        ON DELETE CASCADE
+                )
+                """
+            )
+
+            connection.execute(
+                """
+                CREATE INDEX IF NOT EXISTS
+                idx_file_contents_status
+                ON file_contents(extraction_status)
+                """
+            )
+
+            connection.commit()
+
+    # ==================================================
+    # FILE CONTENT PERSISTENCE
+    # ==================================================
+
+    def save_file_content(
+        self,
+        file_id: int,
+        file_type: str,
+        extracted_text: str,
+        character_count: int,
+        word_count: int,
+        extraction_method: str,
+        extraction_status: str,
+        error_message: str | None = None,
+    ) -> None:
+        """Insert or update extracted content for a file."""
+
+        extracted_at = datetime.now().isoformat()
+
+        with self.get_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO file_contents (
+                    file_id,
+                    file_type,
+                    extracted_text,
+                    character_count,
+                    word_count,
+                    extraction_method,
+                    extraction_status,
+                    error_message,
+                    extracted_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(file_id) DO UPDATE SET
+                    file_type = excluded.file_type,
+                    extracted_text = excluded.extracted_text,
+                    character_count = excluded.character_count,
+                    word_count = excluded.word_count,
+                    extraction_method = excluded.extraction_method,
+                    extraction_status = excluded.extraction_status,
+                    error_message = excluded.error_message,
+                    extracted_at = excluded.extracted_at
+                """,
+                (
+                    file_id,
+                    file_type,
+                    extracted_text,
+                    character_count,
+                    word_count,
+                    extraction_method,
+                    extraction_status,
+                    error_message,
+                    extracted_at,
+                ),
+            )
+            connection.commit()
+
+    def get_file_content(
+        self,
+        file_id: int,
+    ) -> dict | None:
+        """Retrieve extracted content for a file."""
+
+        with self.get_connection() as connection:
+            connection.row_factory = sqlite3.Row
+            row = connection.execute(
+                """
+                SELECT
+                    id,
+                    file_id,
+                    file_type,
+                    extracted_text,
+                    character_count,
+                    word_count,
+                    extraction_method,
+                    extraction_status,
+                    error_message,
+                    extracted_at
+                FROM file_contents
+                WHERE file_id = ?
+                """,
+                (file_id,),
+            ).fetchone()
+
+        return dict(row) if row else None
+

@@ -1,25 +1,12 @@
 from pathlib import Path
 
-from app.duplicates.perceptual_hash_detector import (
-    PerceptualHashDetector,
-)
+from app.duplicates.perceptual_hash_detector import PerceptualHashDetector
 
 
 class NearDuplicateDetector:
-    """
-    Detects visually similar image files using
-    perceptual hashing.
-
-    Unlike SHA-256 duplicate detection, this detector
-    can identify images that are visually similar even
-    when their binary data is different.
-    """
-
     def __init__(
         self,
-        perceptual_hash_detector: (
-            PerceptualHashDetector | None
-        ) = None,
+        perceptual_hash_detector=None,
         similarity_threshold: int = 8,
     ):
         if similarity_threshold < 0:
@@ -32,27 +19,18 @@ class NearDuplicateDetector:
             or PerceptualHashDetector()
         )
 
-        self.similarity_threshold = (
-            similarity_threshold
-        )
+        self.similarity_threshold = similarity_threshold
 
     def find_near_duplicates(
         self,
         file_paths: list[Path],
     ) -> dict[str, list[Path]]:
-        """
-        Find groups of visually similar images.
-
-        Args:
-            file_paths:
-                Image files to analyze.
-
-        Returns:
-            Dictionary mapping a representative hash
-            to a list of visually similar image paths.
-        """
 
         image_hashes = {}
+
+        # -------------------------------------------------
+        # Step 1: Calculate perceptual hashes
+        # -------------------------------------------------
 
         for file_path in file_paths:
 
@@ -60,16 +38,16 @@ class NearDuplicateDetector:
 
             if (
                 path.suffix.lower()
-                not in self.perceptual_hash_detector
-                .SUPPORTED_EXTENSIONS
+                not in self.perceptual_hash_detector.SUPPORTED_EXTENSIONS
             ):
                 continue
 
             try:
 
                 image_hash = (
-                    self.perceptual_hash_detector
-                    .calculate_phash(path)
+                    self.perceptual_hash_detector.calculate_phash(
+                        path
+                    )
                 )
 
                 image_hashes[path] = image_hash
@@ -80,83 +58,100 @@ class NearDuplicateDetector:
                 OSError,
                 ValueError,
             ):
-
                 continue
 
             except Exception:
-
                 continue
-
-        near_duplicate_groups = []
-
-        processed_files = set()
 
         paths = list(image_hashes.keys())
 
+        if len(paths) < 2:
+            return {}
+
+        # -------------------------------------------------
+        # Step 2: Build similarity graph
+        # -------------------------------------------------
+
+        graph = {
+            path: set()
+            for path in paths
+        }
+
         for index, first_path in enumerate(paths):
-
-            if first_path in processed_files:
-                continue
-
-            group = [first_path]
 
             first_hash = image_hashes[first_path]
 
             for second_path in paths[index + 1:]:
 
-                if second_path in processed_files:
-                    continue
-
                 second_hash = image_hashes[second_path]
 
                 distance = (
-                    self.perceptual_hash_detector
-                    .calculate_distance(
+                    self.perceptual_hash_detector.calculate_distance(
                         first_hash,
                         second_hash,
                     )
                 )
 
-                if (
-                    distance
-                    <= self.similarity_threshold
-                ):
+                if distance <= self.similarity_threshold:
 
-                    group.append(second_path)
+                    graph[first_path].add(second_path)
+                    graph[second_path].add(first_path)
 
-            if len(group) > 1:
+        # -------------------------------------------------
+        # Step 3: Find connected components
+        # -------------------------------------------------
 
-                near_duplicate_groups.append(
-                    group
-                )
+        visited = set()
+        groups = []
 
-                processed_files.update(group)
+        for path in paths:
+
+            if path in visited:
+                continue
+
+            stack = [path]
+            component = []
+
+            while stack:
+
+                current_path = stack.pop()
+
+                if current_path in visited:
+                    continue
+
+                visited.add(current_path)
+                component.append(current_path)
+
+                for neighbor in graph[current_path]:
+
+                    if neighbor not in visited:
+                        stack.append(neighbor)
+
+            if len(component) > 1:
+                groups.append(component)
+
+        # -------------------------------------------------
+        # Step 4: Build result dictionary
+        # -------------------------------------------------
 
         result = {}
 
-        for group in near_duplicate_groups:
+        for group in groups:
+
+            representative_path = group[0]
 
             representative_hash = str(
-                image_hashes[group[0]]
+                image_hashes[representative_path]
             )
 
-            result[
-                representative_hash
-            ] = group
+            result[representative_hash] = group
 
         return result
 
     def get_near_duplicate_file_count(
         self,
-        near_duplicate_groups: dict[
-            str,
-            list[Path],
-        ],
+        near_duplicate_groups,
     ) -> int:
-        """
-        Return the total number of files contained
-        in near-duplicate groups.
-        """
 
         return sum(
             len(paths)
@@ -165,32 +160,15 @@ class NearDuplicateDetector:
 
     def get_near_duplicate_group_count(
         self,
-        near_duplicate_groups: dict[
-            str,
-            list[Path],
-        ],
+        near_duplicate_groups,
     ) -> int:
-        """
-        Return the number of near-duplicate groups.
-        """
 
         return len(near_duplicate_groups)
 
     def get_near_duplicate_storage_bytes(
         self,
-        near_duplicate_groups: dict[
-            str,
-            list[Path],
-        ],
+        near_duplicate_groups,
     ) -> int:
-        """
-        Calculate storage occupied by additional copies
-        in near-duplicate groups.
-
-        The first file in each group is treated as the
-        representative file. Remaining files are counted
-        as potentially recoverable storage.
-        """
 
         duplicate_storage = 0
 
@@ -209,7 +187,6 @@ class NearDuplicateDetector:
                     PermissionError,
                     OSError,
                 ):
-
                     continue
 
         return duplicate_storage

@@ -1,4 +1,6 @@
+
 import sys
+from datetime import datetime
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +59,7 @@ def main():
         file_ids = []
 
         for file_path in file_paths:
+            current_time = datetime.now()
 
             metadata = FileMetadata(
                 file_path=file_path,
@@ -64,9 +67,9 @@ def main():
                 extension=".png",
                 mime_type="image/png",
                 size_bytes=1500,
-                created_at=None,
-                modified_at=None,
-                accessed_at=None,
+                created_at=current_time,
+                modified_at=current_time,
+                accessed_at=current_time,
             )
 
             file_id = database.save_file(

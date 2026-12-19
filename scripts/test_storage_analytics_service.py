@@ -31,8 +31,13 @@ def main():
     categories = service.get_storage_by_category()
 
     for category in categories:
+
+        category_name = (
+            category["category"] or "Uncategorized"
+        )
+
         print(
-            f"{category['category']:12} | "
+            f"{category_name:12} | "
             f"Files: {category['file_count']:3} | "
             f"Size: "
             f"{category['total_size_bytes']} bytes"
