@@ -477,6 +477,24 @@ def test_content_success_without_text_is_not_fabricated(client, db_path):
     assert body["reason"] == "not_extracted"
 
 
+def test_success_null_text_is_consistent_across_both_endpoints(client, db_path):
+    """A ``success`` row with NULL text must be unavailable on both endpoints."""
+
+    scan_id = _create_scan(client)
+    _ingest(client, scan_id, [_asset("a")])
+    _set_content(db_path, 1, upload_state="extracted", status="success", text=None)
+
+    detail = client.get(f"/api/mobile/scans/{scan_id}/assets/1").json()
+    content = _content(client, scan_id, 1)
+
+    for body in (detail["content"], content):
+        assert body["available"] is False
+        assert body["extractionStatus"] == "not_extracted"
+
+    assert content["reason"] == "not_extracted"
+    assert content["extractedText"] is None
+
+
 def test_asset_detail_summary_matches_content(client, db_path):
     scan_id = _create_scan(client)
     _ingest(client, scan_id, [_asset("a")])

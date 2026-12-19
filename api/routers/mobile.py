@@ -183,6 +183,20 @@ def _content_state(upload_state: str, content_row) -> str:
     return "not_extracted"
 
 
+# Mapping from an unavailable reason to the extraction status reported by the
+# asset-detail summary. Deriving the status from the resolved reason keeps both
+# content endpoints consistent (e.g. a ``success`` row with no stored text is
+# reported as ``not_extracted`` everywhere).
+_UNAVAILABLE_STATUS = {
+    "empty": "no_text",
+    "extraction_failed": "error",
+    "expired": "expired",
+    "not_uploaded": "not_extracted",
+    "upload_failed": "not_extracted",
+    "not_extracted": "not_extracted",
+}
+
+
 def _content_summary(upload_state: str, content_row) -> MobileAssetContentSummary:
     reason = _content_state(upload_state, content_row)
     if reason == "available" and content_row is not None:
@@ -202,12 +216,9 @@ def _content_summary(upload_state: str, content_row) -> MobileAssetContentSummar
                 else None
             ),
         )
-    status = content_row["extraction_status"] if content_row is not None else (
-        "expired" if reason == "expired" else "not_extracted"
-    )
     return MobileAssetContentSummary(
         available=False,
-        extractionStatus=status,
+        extractionStatus=_UNAVAILABLE_STATUS.get(reason, "not_extracted"),
         characterCount=0,
         wordCount=0,
     )
@@ -432,15 +443,12 @@ def get_asset_content(
     reason = _content_state(asset["upload_state"], content)
 
     if reason != "available" or content is None:
-        status = content["extraction_status"] if content is not None else (
-            "expired" if reason == "expired" else "not_extracted"
-        )
         return MobileAssetContentResponse(
             scanId=scan_id,
             assetId=asset_id,
             available=False,
             reason=reason,
-            extractionStatus=status,
+            extractionStatus=_UNAVAILABLE_STATUS.get(reason, "not_extracted"),
         )
 
     text = content["extracted_text"]
