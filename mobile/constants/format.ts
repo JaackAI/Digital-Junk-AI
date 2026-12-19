@@ -2,6 +2,8 @@
  * Formatting helpers shared by cards and charts.
  */
 
+import type { ApiTimestamp } from '@/services/api/types';
+
 const BYTE_UNITS = ['B', 'KB', 'MB', 'GB', 'TB'];
 
 export function formatBytes(bytes: number, fractionDigits = 1): string {
@@ -69,4 +71,19 @@ export function formatRelativeTime(iso: string): string {
 
   const days = Math.round(absolute / 86400);
   return `${days}d ago`;
+}
+
+/**
+ * Render an `ApiTimestamp` relative to now using its best-effort ISO form.
+ * A missing timestamp stays visibly absent rather than being invented.
+ */
+export function formatApiTimestamp(
+  timestamp: ApiTimestamp | null,
+  fallback = '—'
+): string {
+  if (!timestamp) {
+    return fallback;
+  }
+
+  return formatRelativeTime(timestamp.iso);
 }
