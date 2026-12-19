@@ -1,0 +1,64 @@
+{
+  "systemSetup": [
+    {
+      "name": "Install pip",
+      "command": "curl -fsSL https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py && python3 /tmp/get-pip.py --break-system-packages"
+    },
+    {
+      "name": "Install virtualenv",
+      "command": "python3 -m pip install --break-system-packages virtualenv"
+    }
+  ],
+  "templateName": "custom",
+  "projectDependencies": [
+    {
+      "name": "Create Virtualenv",
+      "command": "python3 -m virtualenv .venv"
+    },
+    {
+      "name": "Install Dependencies",
+      "command": ".venv/bin/pip install -r requirements.txt"
+    }
+  ],
+  "codeChecks": [
+    {
+      "name": "Syntax Check",
+      "command": ".venv/bin/python -m compileall -q app scripts"
+    },
+    {
+      "name": "Import Check",
+      "command": ".venv/bin/python -c \"import app.main\""
+    }
+  ],
+  "buildSteps": [
+    {
+      "name": "Initialize Database",
+      "command": ".venv/bin/python -c \"from app.database.database import Database; d=Database(); d.initialize(); d.migrate_scan_status(); d.migrate_scan_statistics(); d.migrate_file_category(); d.migrate_duplicate_tables(); d.migrate_near_duplicate_tables(); d.migrate_file_contents()\""
+    }
+  ],
+  "runStep": [
+    {
+      "name": "Run Dev Server",
+      "command": ".venv/bin/python -m streamlit run app/main.py --server.port 4000 --server.address 0.0.0.0 --server.enableCORS=false --server.enableXsrfProtection=false --server.headless=true",
+      "port": 4000
+    }
+  ],
+  "deploySteps": [],
+  "cleanupFiles": [
+    ".venv",
+    "data/*.db",
+    "data/*.sqlite",
+    "data/*.sqlite3",
+    "**/__pycache__",
+    "**/*.pyc",
+    ".pytest_cache",
+    ".streamlit/secrets.toml"
+  ],
+  "packageManager": "pip",
+  "envPaths": [
+    {
+      "name": "default",
+      "path": ".env"
+    }
+  ]
+}

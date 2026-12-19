@@ -110,25 +110,31 @@ def main():
     print("DETECTION RESULT")
     print("=" * 60)
 
+    group_count = detector.get_near_duplicate_group_count(
+        near_duplicate_groups
+    )
+
+    file_count = detector.get_near_duplicate_file_count(
+        near_duplicate_groups
+    )
+
+    storage_bytes = detector.get_near_duplicate_storage_bytes(
+        near_duplicate_groups
+    )
+
     print(
         f"Near-duplicate groups: "
-        f"{detector.get_near_duplicate_group_count(
-            near_duplicate_groups
-        )}"
+        f"{group_count}"
     )
 
     print(
         f"Near-duplicate files: "
-        f"{detector.get_near_duplicate_file_count(
-            near_duplicate_groups
-        )}"
+        f"{file_count}"
     )
 
     print(
         f"Recoverable storage: "
-        f"{detector.get_near_duplicate_storage_bytes(
-            near_duplicate_groups
-        )} bytes"
+        f"{storage_bytes} bytes"
     )
 
     if near_duplicate_groups:

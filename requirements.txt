@@ -1,2 +1,10 @@
 streamlit
 pandas
+pillow
+imagehash
+pymupdf
+pytesseract
+python-docx
+openpyxl
+pdf2image
+pytest
