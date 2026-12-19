@@ -11,6 +11,7 @@ import {
   normalizeLabel,
   normalizeMimeType,
   normalizeSizeBytes,
+  resolveDiscoveryCompletion,
   traverseDirectoryTree,
   DEFAULT_MAX_DEPTH,
   DEFAULT_MAX_FILES,
@@ -316,3 +317,66 @@ test('traversal defaults are bounded', () => {
   assert.equal(DEFAULT_MAX_DEPTH, 8);
   assert.equal(DEFAULT_MAX_FILES, 2000);
 });
+
+/* ------------------------------ cancellation ------------------------------ */
+
+test('cancellation during listing before any file is discovered', () => {
+  const result = traverseDirectoryTree('root', makeReader({ root: [fileEntry('a.txt')] }), {
+    isCancelled: () => true,
+  });
+  assert.deepEqual(result.files, []);
+  assert.equal(result.cancelled, true);
+  assert.equal(result.directoriesVisited, 0);
+});
+
+test('cancellation of an empty directory is reported as cancelled', () => {
+  const result = traverseDirectoryTree('root', makeReader({ root: [] }), {
+    isCancelled: () => true,
+  });
+  assert.deepEqual(result.files, []);
+  assert.equal(result.cancelled, true);
+});
+
+test('cancellation after files are discovered but before processing completes', () => {
+  let calls = 0;
+  const result = traverseDirectoryTree(
+    'root',
+    makeReader({ root: [fileEntry('a'), fileEntry('b'), fileEntry('c')] }),
+    {
+      isCancelled: () => {
+        calls += 1;
+        // Allow the initial visit check and the first entry, then cancel.
+        return calls > 2;
+      },
+    }
+  );
+  assert.equal(result.cancelled, true);
+  // Partial discovery is retained by the traversal primitive; the device
+  // service discards it and returns the `cancelled` outcome.
+  assert.ok(result.files.length < 3);
+});
+
+test('normal empty-directory completion is not cancelled', () => {
+  const result = traverseDirectoryTree('root', makeReader({ root: [] }), {
+    isCancelled: () => false,
+  });
+  assert.deepEqual(result.files, []);
+  assert.deepEqual(result.skipped, []);
+  assert.equal(result.cancelled, false);
+  assert.equal(result.truncated, false);
+  assert.equal(result.directoriesVisited, 1);
+});
+
+/* --------------------- discovery completion resolution -------------------- */
+
+test('resolveDiscoveryCompletion treats any cancellation as cancelled', () => {
+  assert.equal(resolveDiscoveryCompletion(true, false), 'cancelled');
+  assert.equal(resolveDiscoveryCompletion(false, true), 'cancelled');
+  assert.equal(resolveDiscoveryCompletion(true, true), 'cancelled');
+});
+
+test('resolveDiscoveryCompletion returns completed only when nothing cancelled', () => {
+  assert.equal(resolveDiscoveryCompletion(false, false), 'completed');
+});
+
+

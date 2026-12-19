@@ -19,6 +19,13 @@
  *     SDK implementation), so large files are never loaded into JS memory.
  *   - The native digest call cannot be interrupted; cancellation is cooperative
  *     between files and directory entries.
+ *
+ * Size limitation (M1):
+ *   - Expo SDK 58 exposes `File.size` as a non-null number and the Android
+ *     implementation returns `file.size ?: 0` (see `FileSystemModule.kt`), while
+ *     SAF reports `documentFile.length() ?: 0`. A provider that cannot report a
+ *     size is therefore indistinguishable from a genuine zero-byte file, so this
+ *     module treats `0` as a real size and does not try to detect "unknown".
  */
 
 import { Directory, File } from 'expo-file-system';
@@ -30,6 +37,7 @@ import {
   normalizeDeviceTimestamp,
   normalizeMimeType,
   normalizeSizeBytes,
+  resolveDiscoveryCompletion,
   traverseDirectoryTree,
   type DeviceFileMetadata,
   type MetadataFailureReason,
@@ -78,7 +86,6 @@ export interface DeviceDiscoveryResult {
   directoriesVisited: number;
   hashedFiles: number;
   truncated: boolean;
-  cancelled: boolean;
 }
 
 export type PickFolderOutcome =
@@ -111,17 +118,6 @@ export function isPickerCancellation(error: unknown): boolean {
     return true;
   }
   return /cancel/i.test(message);
-}
-
-function describeError(error: unknown): string {
-  // Fixed text only: native errors may embed the local URI, which must not leak.
-  if (error && typeof error === 'object' && 'code' in error) {
-    const code = (error as { code?: unknown }).code;
-    if (typeof code === 'string' && /^ERR_[A-Z_]+$/.test(code)) {
-      return `Platform reported ${code}.`;
-    }
-  }
-  return 'The platform reported an error while reading the file.';
 }
 
 /** Opens the system folder picker. Never requests broad storage access. */
@@ -158,7 +154,8 @@ function createTreeReader(): TreeReader<File, Directory> {
 
 /**
  * Hash a file with the SDK's streaming SHA-256 implementation and validate the
- * digest shape. Throws a tagged error so the caller can report per-file failure.
+ * digest shape. Returns a tagged outcome rather than throwing, so the caller can
+ * record a per-file failure without aborting discovery.
  */
 async function hashFile(file: File): Promise<HashOutcome> {
   let digest: string;
@@ -172,7 +169,7 @@ async function hashFile(file: File): Promise<HashOutcome> {
     };
   }
 
-  const value = typeof digest === 'string' ? digest.trim().toLowerCase() : '';
+  const value = typeof digest === 'string' ? digest.trim() : '';
   if (!/^[0-9a-f]{64}$/.test(value)) {
     return {
       ok: false,
@@ -207,6 +204,8 @@ function readSnapshot(file: File): FileSnapshot {
   let mime: string | null = null;
 
   try {
+    // `File.size` is non-null on SDK 58; 0 is treated as a real (possibly
+    // provider-unknown) size, see the module-level "Size limitation" note.
     size = normalizeSizeBytes(file.size);
   } catch {
     size = null;
@@ -248,6 +247,10 @@ function readSnapshot(file: File): FileSnapshot {
  * are entered (see `traverseDirectoryTree`) up to a depth and file cap; skipped
  * folders and capped branches are reported with a reason. An empty folder
  * yields `assets: []` and no failures.
+ *
+ * Cancellation is checked independently of file processing: if traversal was
+ * cancelled, the `cancelled` outcome is returned even when no files were
+ * collected, and any partial results are discarded.
  */
 export async function discoverFolderFiles(
   directory: Directory,
@@ -265,6 +268,13 @@ export async function discoverFolderFiles(
     };
   }
 
+  // Traversal (including an empty folder cancelled during listing) must never
+  // be reported as a completed scan. Checked before the file loop so a
+  // cancellation with zero files is still surfaced.
+  if (resolveDiscoveryCompletion(listing.cancelled, options.isCancelled?.() ?? false) === 'cancelled') {
+    return { status: 'cancelled' };
+  }
+
   const assets: DiscoveredAsset[] = [];
   const failures: DiscoveryFailure[] = [];
   let hashedFiles = 0;
@@ -273,7 +283,7 @@ export async function discoverFolderFiles(
   options.onProgress?.(0, total);
 
   for (let index = 0; index < listing.files.length; index += 1) {
-    if (listing.cancelled || options.isCancelled?.()) {
+    if (options.isCancelled?.()) {
       return { status: 'cancelled' };
     }
 
@@ -360,10 +370,6 @@ export async function discoverFolderFiles(
       directoriesVisited: listing.directoriesVisited,
       hashedFiles,
       truncated: listing.truncated,
-      cancelled: listing.cancelled,
     },
   };
 }
-
-/** Re-export for callers that need the fixed error description. */
-export { describeError as describeDiscoveryError };

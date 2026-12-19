@@ -246,6 +246,19 @@ export interface TraversalResult<FileHandle> {
 export const DEFAULT_MAX_DEPTH = 8;
 export const DEFAULT_MAX_FILES = 2000;
 
+/**
+ * Decides whether a discovery pass finished or was cancelled. Cancellation
+ * always wins over completion — including when traversal was cancelled before
+ * collecting any file (empty folder, or cancel during listing). This is the
+ * single source of truth for the service's final outcome status.
+ */
+export function resolveDiscoveryCompletion(
+  traversalCancelled: boolean,
+  externallyCancelled: boolean
+): 'cancelled' | 'completed' {
+  return traversalCancelled || externallyCancelled ? 'cancelled' : 'completed';
+}
+
 function baseName(relativePath: string): string {
   const segments = relativePath.split('/').filter(Boolean);
   return segments.length > 0 ? segments[segments.length - 1] : '';
