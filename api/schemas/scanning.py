@@ -38,6 +38,9 @@ class IgnoredOption(BaseModel):
 
 
 class DesktopScanAccepted(BaseModel):
+    # Always present and always a job id. ``scanId`` is the database scan id
+    # and may be ``None`` while the scanner is still enumerating the directory;
+    # clients must poll the job endpoints in that case, never the scan ones.
     jobId: str
     scanId: int | None
     source: str = "desktop"
@@ -45,13 +48,33 @@ class DesktopScanAccepted(BaseModel):
     status: str
     acceptedOptions: dict[str, bool]
     ignoredOptions: list[IgnoredOption]
-    fixed: dict[str, int]
+    # Behaviour that is fixed by the existing scanner (not client-selectable).
+    fixed: dict[str, object]
     startedAt: ApiTimestamp | None
 
 
 class ScanProgressResponse(BaseModel):
-    scanId: int
+    # ``scanId`` is a database scan id. It is ``None`` on a job endpoint while
+    # the scan row does not exist yet.
+    scanId: int | None = None
     jobId: str | None = None
+    status: str
+    phase: str
+    processed: int
+    total: int
+    currentFile: str | None = None
+    startedAt: ApiTimestamp | None = None
+    completedAt: ApiTimestamp | None = None
+    error: dict[str, str] | None = None
+
+
+class JobDetailResponse(BaseModel):
+    """State of a background desktop scan job, polled by ``jobId``."""
+
+    jobId: str
+    scanId: int | None = None
+    source: str = "desktop"
+    rootId: str
     status: str
     phase: str
     processed: int

@@ -180,6 +180,46 @@ def test_mobile_source_is_rejected(db_path: str, scan_root: tuple[str, str]) -> 
     assert response.json()["error"]["code"] == "validation_error"
 
 
+def test_unsupported_options_are_ignored_not_accepted(
+    db_path: str, scan_root: tuple[str, str]
+) -> None:
+    """Disabling always-on scanner behaviour cannot be honoured."""
+
+    _, client = _make_client(db_path, (scan_root,))
+    response = client.post(
+        "/api/scans/desktop",
+        json={
+            "source": "desktop",
+            "rootId": "testroot",
+            "options": {
+                "detectExactDuplicates": False,
+                "detectNearDuplicates": False,
+                "extractContent": True,
+            },
+        },
+    )
+    assert response.status_code == 202
+    accepted = response.json()
+
+    assert accepted["acceptedOptions"] == {"extractContent": True}
+    ignored = {item["option"]: item["reason"] for item in accepted["ignoredOptions"]}
+    assert set(ignored) == {"detectExactDuplicates", "detectNearDuplicates"}
+    assert all(reason for reason in ignored.values())
+    assert accepted["fixed"] == {
+        "nearDuplicateThreshold": 8,
+        "exactDuplicateDetection": "always_enabled",
+        "nearDuplicateDetection": "always_enabled",
+        "contentExtraction": "always_when_supported",
+    }
+
+    # Let the background scan finish so teardown is clean.
+    job_id = accepted["jobId"]
+    assert _wait_for(
+        lambda: client.get(f"/api/jobs/{job_id}").json().get("status")
+        == "completed"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Authentication
 # ---------------------------------------------------------------------------
@@ -224,7 +264,17 @@ def test_desktop_scan_runs_in_background_and_records_utc(
     assert accepted["rootId"] == "testroot"
     assert accepted["jobId"].startswith("job-")
     assert accepted["fixed"]["nearDuplicateThreshold"] == 8
-    assert accepted["ignoredOptions"] == []
+    assert accepted["fixed"]["contentExtraction"] == "always_when_supported"
+    # ``extractContent`` defaults to false, which the unmodified scanner cannot
+    # honour; it must be reported as ignored, never accepted.
+    assert accepted["acceptedOptions"] == {
+        "detectExactDuplicates": True,
+        "detectNearDuplicates": True,
+    }
+    assert "extractContent" not in accepted["acceptedOptions"]
+    ignored = {item["option"]: item["reason"] for item in accepted["ignoredOptions"]}
+    assert set(ignored) == {"extractContent"}
+    assert ignored["extractContent"]
     # The absolute root path must never be echoed back.
     assert scan_root[1] not in response.text
 
@@ -274,6 +324,163 @@ def test_desktop_scan_runs_in_background_and_records_utc(
     assert app.state.jobs.get_by_scan(scan_id) is not None
 
 
+# ---------------------------------------------------------------------------
+# Job-id polling (distinct from scan-id polling)
+# ---------------------------------------------------------------------------
+
+
+def test_job_can_be_polled_by_job_id(
+    db_path: str, scan_root: tuple[str, str]
+) -> None:
+    _, client = _make_client(db_path, (scan_root,))
+    accepted = client.post(
+        "/api/scans/desktop", json={"source": "desktop", "rootId": "testroot"}
+    ).json()
+    job_id = accepted["jobId"]
+
+    first = client.get(f"/api/jobs/{job_id}")
+    assert first.status_code == 200
+    assert first.json()["jobId"] == job_id
+    assert first.json()["source"] == "desktop"
+    assert first.json()["rootId"] == "testroot"
+
+    assert _wait_for(
+        lambda: client.get(f"/api/jobs/{job_id}").json().get("status")
+        == "completed"
+    )
+
+    final = client.get(f"/api/jobs/{job_id}").json()
+    assert final["status"] == "completed"
+    assert final["phase"] == "done"
+    assert final["error"] is None
+    assert final["scanId"] is not None
+    assert final["startedAt"]["kind"] == "utc"
+    assert final["completedAt"]["kind"] == "utc"
+
+    progress = client.get(f"/api/jobs/{job_id}/progress").json()
+    assert progress["jobId"] == job_id
+    assert progress["scanId"] == final["scanId"]
+    assert progress["status"] == "completed"
+    assert progress["phase"] == "done"
+
+    # A job id is a different namespace and is never accepted as a scan id.
+    assert job_id != str(final["scanId"])
+    assert client.get(f"/api/scans/{job_id}").status_code == 422
+
+    # A completed job stays observable (well within the retention window).
+    assert client.get(f"/api/jobs/{job_id}").status_code == 200
+
+
+def test_unknown_job_id_is_404_for_both_endpoints(
+    db_path: str, scan_root: tuple[str, str]
+) -> None:
+    _, client = _make_client(db_path, (scan_root,))
+    for path in ("/api/jobs/job-does-not-exist", "/api/jobs/job-does-not-exist/progress"):
+        response = client.get(path)
+        assert response.status_code == 404, path
+        assert response.json()["error"]["code"] == "unknown_job", path
+
+
+def test_post_survives_slow_scan_creation_and_job_polling_recovers(
+    db_path: str,
+    scan_root: tuple[str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the row is not created within the POST wait, ``scanId`` is null.
+
+    The job id remains the reliable handle, and the job endpoint later exposes
+    the database scan id once the row exists.
+    """
+
+    import api.jobs.runner as runner_module
+
+    class SlowScanService:
+        def __init__(self, database=None, **_kwargs) -> None:
+            self.database = database
+
+        def scan(self, directory, progress_callback=None):  # noqa: ANN001
+            # Simulate directory enumeration taking longer than the POST wait.
+            time.sleep(1.6)
+            scan_id = self.database.create_scan(directory)
+            self.database.update_scan_statistics(
+                scan_id=scan_id,
+                files_found=0,
+                files_processed=0,
+                files_failed=0,
+                total_size_bytes=0,
+            )
+            self.database.complete_scan(scan_id)
+            return _ScanResult(scan_id=scan_id)
+
+    monkeypatch.setattr(runner_module, "ScanService", SlowScanService)
+
+    _, client = _make_client(db_path, (scan_root,))
+    response = client.post(
+        "/api/scans/desktop", json={"source": "desktop", "rootId": "testroot"}
+    )
+    assert response.status_code == 202
+    accepted = response.json()
+    job_id = accepted["jobId"]
+    assert accepted["scanId"] is None
+
+    # At this point the scan row genuinely does not exist yet.
+    with sqlite3.connect(db_path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM scans").fetchone()[0] == 0
+
+    pending = client.get(f"/api/jobs/{job_id}").json()
+    assert pending["scanId"] is None
+    assert pending["status"] in {"queued", "running"}
+
+    assert _wait_for(
+        lambda: client.get(f"/api/jobs/{job_id}").json().get("status")
+        == "completed",
+        timeout=30.0,
+    )
+
+    final = client.get(f"/api/jobs/{job_id}").json()
+    assert final["completedAt"] is not None
+    scan_id = final["scanId"]
+    assert scan_id is not None
+
+    detail = client.get(f"/api/scans/{scan_id}").json()
+    assert detail["status"] == "completed"
+    assert detail["startedAt"]["kind"] == "utc"
+
+
+class _ScanResult:
+    """Minimal stand-in for ``ScanResult`` used by the slow-scan test."""
+
+    def __init__(self, scan_id: int | None) -> None:
+        self.scan_id = scan_id
+        self.successful_count = 0
+        self.failed_count = 0
+
+
+def test_finished_jobs_pruned_only_after_retention(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from api.jobs import registry as registry_module
+
+    monkeypatch.setattr(registry_module, "JOB_RETENTION_SECONDS", -1)
+
+    registry = registry_module.JobRegistry()
+    try:
+        finished = registry.create("testroot", "/tmp/root")
+        registry.bind_scan(finished, 123)
+        finished.update(
+            status="completed", completed_at_utc=registry_module.utc_now()
+        )
+        running = registry.create("testroot", "/tmp/root")
+        running.update(status="running", started_at_utc=registry_module.utc_now())
+
+        # Finished and expired jobs are gone; running jobs are never pruned.
+        assert registry.get(finished.job_id) is None
+        assert registry.get_by_scan(123) is None
+        assert registry.get(running.job_id) is not None
+    finally:
+        registry.shutdown()
+
+
 def test_scan_detail_missing_id_is_404(
     db_path: str, scan_root: tuple[str, str]
 ) -> None:
@@ -303,26 +510,38 @@ def test_failed_scan_is_reported_without_leaking_paths(
 
     monkeypatch.setattr(runner_module, "ScanService", FailingScanService)
 
-    app, client = _make_client(db_path, (scan_root,))
+    _, client = _make_client(db_path, (scan_root,))
     response = client.post(
         "/api/scans/desktop", json={"source": "desktop", "rootId": "testroot"}
     )
     assert response.status_code == 202
     accepted = response.json()
     assert accepted["scanId"] is None
+    job_id = accepted["jobId"]
 
-    job = app.state.jobs.get(accepted["jobId"])
-    assert job is not None
-    assert _wait_for(lambda: job.snapshot()["status"] == "failed")
+    assert _wait_for(
+        lambda: client.get(f"/api/jobs/{job_id}").json().get("status")
+        == "failed"
+    )
 
-    snapshot = job.snapshot()
-    assert snapshot["status"] == "failed"
-    assert snapshot["phase"] == "failed"
-    assert snapshot["error"]["code"] == "scan_failed"
+    # A failed job remains observable (within the retention window).
+    failed = client.get(f"/api/jobs/{job_id}")
+    assert failed.status_code == 200
+    body = failed.json()
+    assert body["status"] == "failed"
+    assert body["phase"] == "failed"
+    assert body["scanId"] is None
+    assert body["error"]["code"] == "scan_failed"
+
+    progress = client.get(f"/api/jobs/{job_id}/progress")
+    assert progress.status_code == 200
+    assert progress.json()["status"] == "failed"
+    assert progress.json()["scanId"] is None
+
     # The generic message and the whole response never expose a path.
-    assert scan_root[1] not in snapshot["error"]["message"]
-    assert scan_root[1] not in response.text
-    assert "boom" not in snapshot["error"]["message"]
+    assert scan_root[1] not in body["error"]["message"]
+    assert scan_root[1] not in failed.text
+    assert "boom" not in body["error"]["message"]
 
 
 def test_scan_history_still_lists_desktop_scans(

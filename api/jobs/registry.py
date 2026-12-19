@@ -21,6 +21,10 @@ from api.errors import ApiError
 logger = logging.getLogger("digital_junk.api.jobs")
 
 JOB_PREFIX = "job-"
+# Finished jobs stay observable (by job id) for this long after completion so
+# clients can still fetch the final state/error after polling stops or a scan
+# takes longer than the POST wait. Expired jobs are pruned lazily.
+JOB_RETENTION_SECONDS = 3600
 
 
 @dataclass
@@ -89,6 +93,7 @@ class JobRegistry:
             directory=directory,
         )
         with self._lock:
+            self._prune_locked()
             self._jobs[job.job_id] = job
         return job
 
@@ -99,12 +104,37 @@ class JobRegistry:
 
     def get(self, job_id: str) -> DesktopScanJob | None:
         with self._lock:
+            self._prune_locked()
             return self._jobs.get(job_id)
 
     def get_by_scan(self, scan_id: int) -> DesktopScanJob | None:
         with self._lock:
+            self._prune_locked()
             job_id = self._scan_to_job.get(scan_id)
             return None if job_id is None else self._jobs.get(job_id)
+
+    def _prune_locked(self) -> None:
+        """Drop finished jobs older than the retention window.
+
+        Called with ``self._lock`` held. Running jobs are never pruned, so a
+        long scan remains observable until it finishes and the window elapses.
+        """
+
+        now = utc_now()
+        expired: list[str] = []
+        for job_id, job in self._jobs.items():
+            if job.status not in {"completed", "failed"}:
+                continue
+            finished_at = job.completed_at_utc or job.started_at_utc
+            if finished_at is None:
+                continue
+            if (now - finished_at).total_seconds() > JOB_RETENTION_SECONDS:
+                expired.append(job_id)
+
+        for job_id in expired:
+            job = self._jobs.pop(job_id, None)
+            if job is not None and job.scan_id is not None:
+                self._scan_to_job.pop(job.scan_id, None)
 
     def submit(self, job: DesktopScanJob, runner) -> None:
         self._executor.submit(runner, job)
