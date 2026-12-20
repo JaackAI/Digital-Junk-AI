@@ -165,6 +165,27 @@ export default function HistoryScreen() {
               <Pressable
                 onPress={() =>
                   router.push({
+                    pathname: '/scan/[scanId]',
+                    params: { scanId: String(scan.scanId) },
+                  })
+                }
+                accessibilityRole="button"
+                accessibilityLabel={`Open details for scan ${scan.scanId}`}
+                style={[styles.linkRow, { borderTopColor: theme.colors.border }]}
+              >
+                <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+                  View scan details
+                </Text>
+                <MaterialCommunityIcons
+                  name="chevron-right"
+                  size={18}
+                  color={theme.colors.textSecondary}
+                />
+              </Pressable>
+
+              <Pressable
+                onPress={() =>
+                  router.push({
                     pathname: '/duplicates',
                     params: { scanId: String(scan.scanId) },
                   })
