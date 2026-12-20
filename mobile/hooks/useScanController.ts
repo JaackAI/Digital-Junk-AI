@@ -152,6 +152,7 @@ export type ScanUiPhase =
   | 'unknown'
   | 'auth_required'
   | 'interrupted'
+  | 'awaiting_consent'
   | 'waiting_for_reconciliation';
 
 export interface UseScanControllerResult {
@@ -203,6 +204,8 @@ function uiPhaseFor(session: ScanSession | null, busy: boolean): ScanUiPhase {
       return 'unknown';
     case 'auth_required':
       return 'auth_required';
+    case 'awaiting_consent':
+      return 'awaiting_consent';
     case 'waiting_for_reconciliation':
       return 'waiting_for_reconciliation';
     case 'interrupted':
@@ -279,6 +282,10 @@ export function useScanController(): UseScanControllerResult {
   const [session, setSession] = useState<ScanSession | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Synchronous re-entrancy guard: `busy` is a render value, so it cannot stop
+  // two taps in the same frame from both proceeding. The controller also
+  // single-flights execution; this keeps the UI from firing redundant work.
+  const inFlightRef = useRef(false);
   const [loaded, setLoaded] = useState(false);
 
   // Load a persisted session once so an interrupted scan can be resumed.
@@ -347,9 +354,10 @@ export function useScanController(): UseScanControllerResult {
   }, [getApi]);
 
   const start = useCallback(async () => {
-    if (busy) {
+    if (inFlightRef.current || busy) {
       return;
     }
+    inFlightRef.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -365,6 +373,7 @@ export function useScanController(): UseScanControllerResult {
     } catch (error) {
       setNotice(classifyApiError(error).message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }, [busy, resolveLimits, buildController]);
@@ -384,9 +393,10 @@ export function useScanController(): UseScanControllerResult {
   }, []);
 
   const resume = useCallback(async () => {
-    if (busy) {
+    if (inFlightRef.current || busy) {
       return;
     }
+    inFlightRef.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -397,14 +407,16 @@ export function useScanController(): UseScanControllerResult {
     } catch (error) {
       setNotice(classifyApiError(error).message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }, [busy, resolveLimits, buildController]);
 
   const retry = useCallback(async () => {
-    if (busy) {
+    if (inFlightRef.current || busy) {
       return;
     }
+    inFlightRef.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -418,6 +430,7 @@ export function useScanController(): UseScanControllerResult {
     } catch (error) {
       setNotice(classifyApiError(error).message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }, [busy, resolveLimits, buildController, session]);
@@ -428,9 +441,10 @@ export function useScanController(): UseScanControllerResult {
    * exactly this decision.
    */
   const allowContentUpload = useCallback(async () => {
-    if (busy) {
+    if (inFlightRef.current || busy) {
       return;
     }
+    inFlightRef.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -448,6 +462,7 @@ export function useScanController(): UseScanControllerResult {
     } catch (error) {
       setNotice(classifyApiError(error).message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }, [busy, resolveLimits, buildController, session]);
@@ -457,9 +472,10 @@ export function useScanController(): UseScanControllerResult {
    * metadata-only before finalization proceeds; no ticket is ever requested.
    */
   const declineContentUpload = useCallback(async () => {
-    if (busy) {
+    if (inFlightRef.current || busy) {
       return;
     }
+    inFlightRef.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -477,6 +493,7 @@ export function useScanController(): UseScanControllerResult {
     } catch (error) {
       setNotice(classifyApiError(error).message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }, [busy, resolveLimits, buildController, session]);
@@ -486,7 +503,7 @@ export function useScanController(): UseScanControllerResult {
    * way to finalize past an upload that could not be confirmed.
    */
   const finishWithoutUnresolved = useCallback(async () => {
-    if (busy) {
+    if (inFlightRef.current || busy) {
       return;
     }
     const controller = controllerRef.current;
@@ -494,6 +511,7 @@ export function useScanController(): UseScanControllerResult {
     if (!session || !controller || !store) {
       return;
     }
+    inFlightRef.current = true;
     setBusy(true);
     setNotice(null);
     try {
@@ -506,6 +524,7 @@ export function useScanController(): UseScanControllerResult {
     } catch (error) {
       setNotice(classifyApiError(error).message);
     } finally {
+      inFlightRef.current = false;
       setBusy(false);
     }
   }, [busy, session]);
@@ -527,6 +546,7 @@ export function useScanController(): UseScanControllerResult {
     session !== null &&
     !busy &&
     (session.status === 'interrupted' ||
+      session.status === 'awaiting_consent' ||
       session.status === 'waiting_for_reconciliation' ||
       session.status === 'auth_required' ||
       session.status === 'creating_scan' ||

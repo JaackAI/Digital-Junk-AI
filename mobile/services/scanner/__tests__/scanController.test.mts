@@ -17,6 +17,7 @@ import {
   type ScanSession,
 } from '../scanSession.ts';
 import { createMemoryScanSessionStore } from '../scanSessionStore.ts';
+import { applyUploadConsent } from '../uploadPlan.ts';
 import type {
   MobileAssetBatchResult,
   MobileScan,
@@ -1130,13 +1131,30 @@ function orderedApi(order: string[]): FakeApi {
 function uploadDeps(
   api: FakeApi,
   uploader: ContentUploader
-): { deps: ScanControllerDeps } {
+): { deps: ScanControllerDeps; store: ReturnType<typeof createMemoryScanSessionStore> } {
   const discovery = new FakeDiscovery(
     { status: 'picked', directory: {} },
     { status: 'completed', result: discoveryResult(2) }
   );
-  const { deps } = makeDeps(api, discovery);
-  return { deps: { ...deps, contentUploader: uploader } };
+  const { deps, store } = makeDeps(api, discovery);
+  return { deps: { ...deps, contentUploader: uploader }, store };
+}
+
+/** Apply the same consent transition the real uploader persists. */
+function withConsent(
+  session: ScanSession,
+  consent: 'granted' | 'declined'
+): ScanSession {
+  return applyUploadConsent(session, consent, 1_700_000_000_000);
+}
+
+/** Deferred promise so a concurrent caller can overlap an in-flight run. */
+function deferred(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((res) => {
+    resolve = res;
+  });
+  return { promise, resolve };
 }
 
 test('the upload pass runs after batch registration and before finalize', async () => {
@@ -1148,10 +1166,17 @@ test('the upload pass runs after batch registration and before finalize', async 
   });
   const { deps } = uploadDeps(api, uploader);
   const controller = new ScanController(deps);
-  const result = await controller.start();
+
+  const paused = await controller.start();
+  assert.equal(paused.session?.status, 'awaiting_consent');
+
+  const granted = withConsent(paused.session as ScanSession, 'granted');
+  controller.setSession(granted);
+  const result = await controller.resume(granted);
+
   assert.deepEqual(order, ['ingest', 'upload', 'finalize']);
   assert.equal(api.finalizeCalls, 1);
-  assert.equal(result.session?.status, 'completed');
+  assert.equal(result?.status, 'completed');
 });
 
 test('blockFinalize keeps the scan open and never finalizes', async () => {
@@ -1163,10 +1188,15 @@ test('blockFinalize keeps the scan open and never finalizes', async () => {
   }));
   const { deps } = uploadDeps(api, uploader);
   const controller = new ScanController(deps);
-  const result = await controller.start();
+
+  const paused = await controller.start();
+  const granted = withConsent(paused.session as ScanSession, 'granted');
+  controller.setSession(granted);
+  const result = await controller.resume(granted);
+
   assert.equal(api.finalizeCalls, 0, 'finalize never called');
   assert.equal(order.includes('finalize'), false);
-  assert.equal(result.session?.status, 'uploading');
+  assert.equal(result?.status, 'uploading');
 });
 
 test('declined consent preserves metadata-only and still finalizes', async () => {
@@ -1181,10 +1211,16 @@ test('declined consent preserves metadata-only and still finalizes', async () =>
   });
   const { deps } = uploadDeps(api, uploader);
   const controller = new ScanController(deps);
-  const result = await controller.start();
+
+  const paused = await controller.start();
+  const declined = withConsent(paused.session as ScanSession, 'declined');
+  controller.setSession(declined);
+  const result = await controller.resume(declined);
+
   assert.equal(api.finalizeCalls, 1);
-  assert.equal(result.session?.status, 'completed');
-  assert.equal(result.session?.assets.every((asset) => asset.uploadState === 'not_selected'), true);
+  assert.equal(result?.status, 'completed');
+  assert.equal(result?.assets.every((asset) => asset.uploadState === 'not_selected'), true);
+  assert.equal(uploader.seenConsent, 'declined');
 });
 
 test('an uploader that throws fails the scan honestly and never finalizes', async () => {
@@ -1196,10 +1232,15 @@ test('an uploader that throws fails the scan honestly and never finalizes', asyn
   );
   const { deps } = uploadDeps(api, uploader);
   const controller = new ScanController(deps);
-  const result = await controller.start();
+
+  const paused = await controller.start();
+  const granted = withConsent(paused.session as ScanSession, 'granted');
+  controller.setSession(granted);
+  const result = await controller.resume(granted);
+
   assert.equal(api.finalizeCalls, 0, 'finalize never called on upload failure');
-  assert.equal(result.session?.status, 'failed');
-  assert.equal(result.session?.error?.code, 'upload_failed');
+  assert.equal(result?.status, 'failed');
+  assert.equal(result?.error?.code, 'upload_failed');
 });
 
 test('the uploader receives the scan session with its consent decision', async () => {
@@ -1210,7 +1251,169 @@ test('the uploader receives the scan session with its consent decision', async (
   }));
   const { deps } = uploadDeps(api, uploader);
   const controller = new ScanController(deps);
-  await controller.start();
-  // Default session consent is `not_requested`; the uploader sees that verbatim.
-  assert.equal(uploader.seenConsent, 'not_requested');
+
+  const paused = await controller.start();
+  const granted = withConsent(paused.session as ScanSession, 'granted');
+  controller.setSession(granted);
+  await controller.resume(granted);
+
+  assert.equal(uploader.seenConsent, 'granted');
+});
+
+test('a fresh scan pauses at awaiting_consent without uploading or finalizing', async () => {
+  const order: string[] = [];
+  const api = orderedApi(order);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const { deps, store } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+
+  const result = await controller.start();
+
+  assert.equal(result.status, 'finished');
+  assert.equal(result.session?.status, 'awaiting_consent');
+  assert.equal(result.session?.uploadConsent, 'not_requested');
+  assert.equal(api.finalizeCalls, 0, 'no finalize before consent');
+  assert.equal(order.includes('upload'), false, 'no upload before consent');
+  assert.equal(store.peek()?.status, 'awaiting_consent', 'pause is persisted durably');
+});
+
+test('allowing upload resumes and finalizes exactly once', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+
+  const paused = await controller.start();
+  const granted = withConsent(paused.session as ScanSession, 'granted');
+  controller.setSession(granted);
+  const result = await controller.resume(granted);
+
+  assert.equal(uploader.seenConsent, 'granted');
+  assert.equal(api.finalizeCalls, 1);
+  assert.equal(result?.status, 'completed');
+});
+
+test('declining upload finalizes metadata-only once', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+
+  const paused = await controller.start();
+  const declined = withConsent(paused.session as ScanSession, 'declined');
+  controller.setSession(declined);
+  const result = await controller.resume(declined);
+
+  assert.equal(uploader.seenConsent, 'declined');
+  assert.equal(api.finalizeCalls, 1);
+  assert.equal(result?.status, 'completed');
+  assert.equal(
+    result?.assets.every((asset) => asset.uploadState === 'not_selected'),
+    true
+  );
+});
+
+test('a restart while awaiting consent re-pauses without finalizing or granting', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const { deps, store } = uploadDeps(api, uploader);
+
+  const first = new ScanController(deps);
+  const paused = await first.start();
+  assert.equal(paused.session?.status, 'awaiting_consent');
+
+  // Simulate a cold start: a brand-new controller reads the persisted record.
+  const second = new ScanController(deps);
+  const resumed = await second.resume();
+
+  assert.equal(resumed?.status, 'awaiting_consent');
+  assert.equal(resumed?.uploadConsent, 'not_requested', 'consent is never auto-granted');
+  assert.equal(api.finalizeCalls, 0, 'restart never silently finalizes');
+  assert.equal(uploader.order.includes('upload'), false);
+  assert.equal(store.peek()?.status, 'awaiting_consent');
+});
+
+test('cancelling while awaiting consent cancels the backend scan and never finalizes', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+
+  const paused = await controller.start();
+  assert.equal(paused.session?.status, 'awaiting_consent');
+
+  const cancelled = await controller.cancel();
+
+  assert.equal(api.cancelCalls, 1);
+  assert.equal(api.finalizeCalls, 0);
+  assert.equal(cancelled?.status, 'cancelled');
+});
+
+test('concurrent resumes run one upload pass and one finalize', async () => {
+  const api = orderedApi([]);
+  const gate = deferred();
+  let uploadRuns = 0;
+  const uploader = new RecordingUploader(async (session) => {
+    uploadRuns += 1;
+    await gate.promise;
+    return { session, blockFinalize: false };
+  });
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+
+  const paused = await controller.start();
+  const granted = withConsent(paused.session as ScanSession, 'granted');
+  controller.setSession(granted);
+
+  const firstResume = controller.resume(granted);
+  // Second tap lands while the first run is still awaiting the uploader.
+  const secondResume = controller.resume(granted);
+  gate.resolve();
+
+  const [first, second] = await Promise.all([firstResume, secondResume]);
+
+  assert.equal(uploadRuns, 1, 'upload pass ran exactly once');
+  assert.equal(api.finalizeCalls, 1, 'finalized exactly once');
+  assert.equal(first?.status, 'completed');
+  // The overlapped call is a no-op that returns the in-flight session rather
+  // than replaying work.
+  assert.ok(second, 'second resume still resolves to a session');
+});
+
+test('a failed consent checkpoint stops the scan without uploading or finalizing', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const failing = rejectingStore((session) => session.status === 'awaiting_consent');
+  const discovery = new FakeDiscovery(
+    { status: 'picked', directory: {} },
+    { status: 'completed', result: discoveryResult(2) }
+  );
+  const { deps } = makeDeps(api, discovery, { store: failing.store });
+  const controller = new ScanController({ ...deps, contentUploader: uploader });
+
+  const result = await controller.start();
+
+  assert.equal(result.session?.status, 'awaiting_consent');
+  assert.equal(result.session?.error?.code, 'persist_failed');
+  assert.equal(api.finalizeCalls, 0, 'never finalizes on an unsaved checkpoint');
+  assert.equal(uploader.order.includes('upload'), false, 'never uploads on an unsaved checkpoint');
+  assert.notEqual(failing.peek()?.status, 'awaiting_consent');
 });

@@ -9,6 +9,7 @@ import {
   buildScanSession,
   countConfirmedAssets,
   describeLimitViolation,
+  isActivePhase,
   isResumablePhase,
   isTerminalPhase,
   parseScanSession,
@@ -234,6 +235,23 @@ test('terminal and resumable phase classification', () => {
   assert.equal(isResumablePhase('waiting_for_reconciliation'), true);
   assert.equal(isResumablePhase('auth_required'), true);
   assert.equal(isResumablePhase('completed'), false);
+});
+
+test('awaiting_consent is resumable and active but never terminal', () => {
+  assert.equal(isResumablePhase('awaiting_consent'), true);
+  assert.equal(isActivePhase('awaiting_consent'), true);
+  assert.equal(isTerminalPhase('awaiting_consent'), false);
+});
+
+test('a persisted awaiting_consent session survives a restart', () => {
+  const session: ScanSession = {
+    ...buildScanSession(buildInput(2, 2)),
+    status: 'awaiting_consent',
+  };
+  const parsed = parseScanSession(serializeScanSession(session));
+  assert.ok(parsed);
+  assert.equal(parsed?.status, 'awaiting_consent');
+  assert.equal(parsed?.uploadConsent, 'not_requested');
 });
 
 /* ------------------------------ persistence ------------------------------- */

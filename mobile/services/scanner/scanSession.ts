@@ -73,6 +73,7 @@ export type ScanPhase =
   | 'empty'
   | 'creating_scan'
   | 'registration'
+  | 'awaiting_consent'
   | 'uploading'
   | 'waiting_for_reconciliation'
   | 'finalizing'
@@ -211,6 +212,7 @@ const RESUMABLE_PHASES: ReadonlySet<ScanPhase> = new Set([
   'discovered',
   'creating_scan',
   'registration',
+  'awaiting_consent',
   'uploading',
   'waiting_for_reconciliation',
   'finalizing',
@@ -235,6 +237,7 @@ export function isActivePhase(phase: ScanPhase): boolean {
     phase === 'discovered' ||
     phase === 'creating_scan' ||
     phase === 'registration' ||
+    phase === 'awaiting_consent' ||
     phase === 'uploading' ||
     phase === 'waiting_for_reconciliation' ||
     phase === 'finalizing'
@@ -427,6 +430,7 @@ const PHASES: ReadonlySet<string> = new Set<ScanPhase>([
   'empty',
   'creating_scan',
   'registration',
+  'awaiting_consent',
   'uploading',
   'waiting_for_reconciliation',
   'finalizing',

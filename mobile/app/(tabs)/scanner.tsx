@@ -26,6 +26,7 @@ const PHASE_LABEL: Record<ScanUiPhase, string> = {
   unknown: 'UNKNOWN',
   auth_required: 'AUTH REQUIRED',
   interrupted: 'INTERRUPTED',
+  awaiting_consent: 'NEEDS CONSENT',
   waiting_for_reconciliation: 'NEEDS RECONCILIATION',
 };
 
@@ -40,6 +41,7 @@ const PHASE_TONE: Record<ScanUiPhase, TagTone> = {
   unknown: 'warning',
   auth_required: 'danger',
   interrupted: 'warning',
+  awaiting_consent: 'warning',
   waiting_for_reconciliation: 'warning',
 };
 
@@ -60,6 +62,8 @@ function describePhase(session: ScanSession | null, phase: ScanUiPhase): string 
       return 'Creating the scan on the backend.';
     case 'registration':
       return 'Registering file metadata with the backend in batches.';
+    case 'awaiting_consent':
+      return 'Choose whether to upload the contents of supported files, or keep metadata only. The scan is paused until you decide.';
     case 'waiting_for_reconciliation':
       return 'Some requests were not confirmed. Reconcile with the backend before continuing.';
     case 'finalizing':
@@ -179,7 +183,7 @@ export default function ScannerScreen() {
                   testID="scanner-resume"
                 />
               ) : null}
-              {scan.phase === 'running' ? (
+              {scan.phase === 'running' || scan.phase === 'awaiting_consent' ? (
                 <AppButton
                   label="Cancel"
                   icon="close"

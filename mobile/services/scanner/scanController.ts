@@ -209,6 +209,8 @@ export class ScanController {
   private current: ScanSession | null = null;
   private cancelRequested = false;
   private finished = false;
+  /** Guards against concurrent start/resume/retry runs duplicating work. */
+  private executing = false;
 
   constructor(deps: ScanControllerDeps) {
     this.deps = deps;
@@ -281,31 +283,69 @@ export class ScanController {
   /**
    * Load a persisted session and, when it is resumable, continue registration
    * from the exact persisted state (no rediscovery, no rehash).
+   *
+   * A second call while a run is already executing is a no-op that returns the
+   * in-flight session, so concurrent resume taps cannot double-upload or
+   * double-finalize. Cancellation is still possible because `cancel()` sets the
+   * stop flag independently of this guard.
    */
   async resume(session?: ScanSession | null): Promise<ScanSession | null> {
-    this.resetRun();
-    const loaded = session ?? (await this.deps.store.load());
-    if (!loaded || !isResumablePhase(loaded.status)) {
-      this.current = loaded;
-      return loaded;
+    if (this.executing) {
+      return this.current;
     }
-    this.current = { ...loaded, status: 'interrupted' };
-    await this.persist(this.current);
-    return this.execute(this.current);
+    // Claim the single-flight guard synchronously, before any await, so two
+    // same-tick resume taps cannot both proceed to run the upload pass.
+    this.executing = true;
+    try {
+      this.resetRun();
+      const loaded = session ?? (await this.deps.store.load());
+      if (!loaded || !isResumablePhase(loaded.status)) {
+        this.current = loaded;
+        return loaded;
+      }
+      this.current = { ...loaded, status: 'interrupted' };
+      await this.persist(this.current);
+      return await this.runExecution(this.current);
+    } finally {
+      this.executing = false;
+    }
   }
 
   /** Re-run registration for a session parked in `waiting_for_reconciliation`. */
   async retry(): Promise<ScanSession | null> {
+    if (this.executing) {
+      return this.current;
+    }
     if (!this.current) {
       return null;
     }
-    this.resetRun();
-    return this.execute(this.current);
+    this.executing = true;
+    try {
+      this.resetRun();
+      return await this.runExecution(this.current);
+    } finally {
+      this.executing = false;
+    }
   }
 
   /* -------------------------- registration ---------------------------- */
 
   private async execute(start: ScanSession): Promise<ScanSession> {
+    // Single-flight: a concurrent run must never replay batches, the upload
+    // pass or finalization. The first run owns the work; later callers return
+    // the live session.
+    if (this.executing) {
+      return this.current ?? start;
+    }
+    this.executing = true;
+    try {
+      return await this.runExecution(start);
+    } finally {
+      this.executing = false;
+    }
+  }
+
+  private async runExecution(start: ScanSession): Promise<ScanSession> {
     let session = start;
 
     // Pre-flight limits before touching the backend.
@@ -374,6 +414,34 @@ export class ScanController {
 
     if (this.cancelRequested) {
       return this.performCancel(session);
+    }
+
+    // Consent gate: with a content uploader present, a scan must not finalize
+    // until the user has explicitly chosen to allow or decline content upload.
+    // Pause here (durably) and let the UI drive the decision. Declining or
+    // allowing persists a non-`not_requested` consent, which re-enters here and
+    // passes the gate. This keeps the backend scan `ingesting` so upload tickets
+    // can still be issued after the user decides.
+    if (this.deps.contentUploader && session.uploadConsent === 'not_requested') {
+      const paused: ScanSession = { ...session, status: 'awaiting_consent' };
+      this.current = paused;
+      try {
+        await this.persist(paused);
+      } catch (error) {
+        // Do not upload or finalize on an unsaved decision point. Keep the
+        // in-memory pause so the UI is honest, but surface the save failure.
+        const unsaved: ScanSession = {
+          ...paused,
+          error: {
+            code: 'persist_failed',
+            message: `The consent checkpoint could not be saved on this device (${this.failureMessage(error)}), so the scan will not continue until it can be saved. Nothing has been uploaded.`,
+          },
+        };
+        this.current = unsaved;
+        this.deps.onUpdate?.(unsaved);
+        return unsaved;
+      }
+      return paused;
     }
 
     // Content upload is explicit opt-in; the uploader itself preserves
