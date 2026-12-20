@@ -144,7 +144,6 @@ function contentStateForUpload(uploadState: UploadAssetState): MobileUploadState
       return 'extracted';
     case 'no_text':
     case 'uploaded_expired':
-    case 'extraction_failed':
       return 'uploaded';
     case 'verification_failed':
       return 'failed';
