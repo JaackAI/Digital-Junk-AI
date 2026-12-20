@@ -4,6 +4,7 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 
 import { AppButton } from '@/components/AppButton';
 import { Card } from '@/components/Card';
+import { ScanAssetRow } from '@/components/ScanAssetRow';
 import { Screen } from '@/components/Screen';
 import { SectionHeader } from '@/components/SectionHeader';
 import { StatCard, StatGrid } from '@/components/StatCard';
@@ -12,8 +13,16 @@ import { TopBar } from '@/components/TopBar';
 import { formatBytes, formatNumber } from '@/constants/format';
 import { useScanController, type ScanUiPhase } from '@/hooks/useScanController';
 import { useTheme } from '@/hooks/useTheme';
-import type { ScanSession } from '@/services/scanner/scanSession';
+import type { MobileAsset, MobileUploadState } from '@/services/api/types';
+import type {
+  ScanSession,
+  ScanSessionAsset,
+  UploadAssetState,
+} from '@/services/scanner/scanSession';
 import { describeUploadState, type UploadSummary } from '@/services/scanner/uploadPlan';
+
+/** Cap the rows rendered at once; a scan can hold thousands of files. */
+const MAX_PER_FILE_ROWS = 100;
 
 const PHASE_LABEL: Record<ScanUiPhase, string> = {
   idle: 'READY',
@@ -118,6 +127,110 @@ function UploadBreakdown({ uploads }: { uploads: UploadSummary }) {
         </Text>
       ))}
     </View>
+  );
+}
+
+/**
+ * Project the scanner's detailed client upload state onto the server's coarse
+ * content-state vocabulary. This never claims more than the app has confirmed:
+ * a file is `extracted` only when the backend reported extracted text, and any
+ * state that is not confirmed-uploaded stays `metadata_only`. Uploads still in
+ * flight or awaiting confirmation therefore stay metadata-only here; the
+ * aggregate breakdown above counts them separately.
+ */
+function contentStateForUpload(uploadState: UploadAssetState): MobileUploadState {
+  switch (uploadState) {
+    case 'extracted':
+      return 'extracted';
+    case 'no_text':
+    case 'uploaded_expired':
+    case 'extraction_failed':
+      return 'uploaded';
+    case 'verification_failed':
+      return 'failed';
+    default:
+      return 'metadata_only';
+  }
+}
+
+/**
+ * Read-only view model for `ScanAssetRow`. Built from API-safe metadata only —
+ * `localUri` and `localRelativePath` are never read, so no device path can
+ * reach the row.
+ */
+function toDisplayAsset(asset: ScanSessionAsset): MobileAsset {
+  return {
+    assetId: asset.serverAssetId ?? 0,
+    clientAssetId: asset.clientAssetId,
+    label: asset.metadata.label,
+    extension: asset.metadata.extension,
+    mimeType: asset.metadata.mimeType,
+    sizeBytes: asset.metadata.sizeBytes,
+    sha256: asset.metadata.sha256,
+    hashSource: 'device_reported',
+    uploadState: contentStateForUpload(asset.uploadState),
+    modifiedAtDeviceMs: asset.metadata.modifiedAtDeviceMs,
+    createdAtDeviceMs: asset.metadata.createdAtDeviceMs,
+  };
+}
+
+/** Uploads that the backend has not yet confirmed one way or the other. */
+function isUnconfirmedUpload(uploadState: UploadAssetState): boolean {
+  return (
+    uploadState === 'pending' ||
+    uploadState === 'uploading' ||
+    uploadState === 'interrupted' ||
+    uploadState === 'unresolved'
+  );
+}
+
+/** Per-file outcomes beneath the aggregate upload breakdown. */
+function PerFileOutcomes({ assets }: { assets: ScanSessionAsset[] }) {
+  const theme = useTheme();
+  const shown = assets.slice(0, MAX_PER_FILE_ROWS);
+  const remaining = assets.length - shown.length;
+  const hasUnconfirmed = assets.some((asset) => isUnconfirmedUpload(asset.uploadState));
+
+  return (
+    <>
+      <SectionHeader
+        title="Per-file outcomes"
+        subtitle="Server-visible content state for each file"
+      />
+
+      <Card>
+        <View style={styles.assetList}>
+          {shown.map((asset, index) => (
+            <View
+              key={asset.clientAssetId}
+              style={
+                index > 0
+                  ? { borderTopWidth: 1, borderTopColor: theme.colors.border, paddingTop: 14 }
+                  : undefined
+              }
+            >
+              <ScanAssetRow asset={toDisplayAsset(asset)} />
+            </View>
+          ))}
+        </View>
+
+        <Text style={[theme.typography.micro, { color: theme.colors.textMuted, marginTop: 12 }]}>
+          {remaining > 0
+            ? `Showing the first ${formatNumber(shown.length)} of ${formatNumber(
+                assets.length
+              )} files. Open this scan in History for the complete list.`
+            : `${formatNumber(assets.length)} file${assets.length === 1 ? '' : 's'} listed.`}
+        </Text>
+
+        {hasUnconfirmed ? (
+          <Text style={[theme.typography.micro, { color: theme.colors.textMuted, marginTop: 6 }]}>
+            A file is marked extracted only when the backend confirmed text. Files still
+            uploading or awaiting confirmation stay metadata-only here; the breakdown above
+            counts those client-side outcomes separately.
+          </Text>
+        ) : null}
+      </Card>
+    </>
   );
 }
 
@@ -313,6 +426,10 @@ export default function ScannerScreen() {
             </Card>
           ) : null}
 
+          {session && session.assets.length > 0 ? (
+            <PerFileOutcomes assets={session.assets} />
+          ) : null}
+
           {session && summary ? (
             <>
               <SectionHeader title="This device" subtitle="Discovery and hashing results" />
@@ -477,5 +594,8 @@ const styles = StyleSheet.create({
   breakdown: {
     marginTop: 12,
     gap: 4,
+  },
+  assetList: {
+    gap: 14,
   },
 });
