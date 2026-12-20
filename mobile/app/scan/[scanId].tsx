@@ -240,7 +240,7 @@ export default function ScanDetailScreen() {
                       : undefined
                   }
                 >
-                  <ScanAssetRow asset={asset} />
+                  <ScanAssetRow asset={asset} contentConfirmed={false} />
                 </View>
               ))}
             </View>

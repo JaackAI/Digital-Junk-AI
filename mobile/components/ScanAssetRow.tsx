@@ -5,52 +5,130 @@ import { MaterialCommunityIcons } from '@expo/vector-icons';
 import { Tag, type TagTone } from '@/components/Tag';
 import { formatBytes } from '@/constants/format';
 import { useTheme } from '@/hooks/useTheme';
-import type { MobileAsset, MobileUploadState } from '@/services/api/types';
+import type { MobileAsset, MobileAssetContentSummary } from '@/services/api/types';
 
 interface UploadAppearance {
   label: string;
   tone: TagTone;
-  /** Honest content summary derived from the server's upload state. */
+  /** Honest content summary derived from the server's reported state. */
   content: string;
 }
 
-/**
- * The server's upload state is the only source of truth for content handling.
- * `extracted` is reported only when the backend itself recorded extracted text;
- * this component never infers extraction from a filename or extension and never
- * mentions OCR.
- */
-const APPEARANCE: Record<MobileUploadState, UploadAppearance> = {
-  metadata_only: {
-    label: 'METADATA ONLY',
-    tone: 'neutral',
-    content: 'Content not uploaded — metadata only.',
-  },
-  uploaded: {
-    label: 'UPLOADED',
-    tone: 'warning',
-    content: 'Uploaded — no extracted text is on record.',
-  },
-  extracted: {
-    label: 'EXTRACTED',
-    tone: 'success',
-    content: 'Content available — extracted by the backend.',
-  },
-  failed: {
-    label: 'FAILED',
-    tone: 'danger',
-    content: 'Upload failed — content is not available.',
-  },
+const METADATA_ONLY: UploadAppearance = {
+  label: 'METADATA ONLY',
+  tone: 'neutral',
+  content: 'Content not uploaded — metadata only.',
 };
-
+const UPLOADED_NO_TEXT: UploadAppearance = {
+  label: 'UPLOADED',
+  tone: 'warning',
+  content: 'Uploaded — no extracted text is on record.',
+};
+const UPLOADED_EXPIRED: UploadAppearance = {
+  label: 'UPLOADED',
+  tone: 'warning',
+  content: 'Uploaded — text expired on the server.',
+};
+const EXTRACTED: UploadAppearance = {
+  label: 'EXTRACTED',
+  tone: 'success',
+  content: 'Content available — extracted by the backend.',
+};
+const FAILED: UploadAppearance = {
+  label: 'FAILED',
+  tone: 'danger',
+  content: 'Upload failed — content is not available.',
+};
+const EXTRACTION_FAILED: UploadAppearance = {
+  label: 'METADATA ONLY',
+  tone: 'neutral',
+  content: 'Text extraction failed — the asset remains metadata only.',
+};
+const NOT_AVAILABLE: UploadAppearance = {
+  label: 'NOT AVAILABLE',
+  tone: 'neutral',
+  content: 'Content is not available.',
+};
+const PROCESSED_UNCONFIRMED: UploadAppearance = {
+  label: 'PROCESSED',
+  tone: 'neutral',
+  content: 'Processed by the backend — text availability is not included in this list.',
+};
 const UNKNOWN_APPEARANCE: UploadAppearance = {
   label: 'UNKNOWN',
   tone: 'neutral',
   content: 'Content status not reported by the backend.',
 };
 
+/** Appearance for an upload state when no content summary is available. */
+function appearanceForUploadState(uploadState: MobileAsset['uploadState']): UploadAppearance {
+  switch (uploadState) {
+    case 'metadata_only':
+      return METADATA_ONLY;
+    case 'uploaded':
+      return UPLOADED_NO_TEXT;
+    case 'extracted':
+      return EXTRACTED;
+    case 'failed':
+      return FAILED;
+    default:
+      return UNKNOWN_APPEARANCE;
+  }
+}
+
+/**
+ * Resolve the honest appearance for one asset.
+ *
+ * A server-confirmed content summary is authoritative: `EXTRACTED` is shown
+ * only when the backend reports `available === true` and
+ * `extractionStatus === 'success'`. `no_text` is shown as uploaded-without-text,
+ * an extraction error keeps the asset metadata-only, and every other
+ * unavailable/inconsistent state is never presented as extracted.
+ *
+ * The paginated list endpoint carries no content summary, so an `extracted`
+ * upload state there cannot distinguish a text-bearing file from a `no_text`
+ * one. Callers that know this pass `contentConfirmed={false}`, and an
+ * unconfirmed `extracted` state is shown as a neutral "processed" status rather
+ * than claiming content is available.
+ */
+function appearanceFor(
+  asset: MobileAsset,
+  content: MobileAssetContentSummary | null | undefined,
+  contentConfirmed: boolean
+): UploadAppearance {
+  if (content) {
+    if (content.available && content.extractionStatus === 'success') {
+      return EXTRACTED;
+    }
+    if (content.extractionStatus === 'no_text') {
+      return UPLOADED_NO_TEXT;
+    }
+    if (content.extractionStatus === 'expired') {
+      return UPLOADED_EXPIRED;
+    }
+    if (content.extractionStatus === 'error') {
+      return EXTRACTION_FAILED;
+    }
+    return NOT_AVAILABLE;
+  }
+
+  if (!contentConfirmed && asset.uploadState === 'extracted') {
+    return PROCESSED_UNCONFIRMED;
+  }
+
+  return appearanceForUploadState(asset.uploadState);
+}
+
 export interface ScanAssetRowProps {
   asset: MobileAsset;
+  /** Server-confirmed content summary, when the caller has one. */
+  content?: MobileAssetContentSummary | null;
+  /**
+   * When false, the caller cannot confirm per-file text availability (the list
+   * endpoint omits the content summary). An unconfirmed `extracted` state is
+   * then shown as processed rather than "content available". Defaults to true.
+   */
+  contentConfirmed?: boolean;
 }
 
 /**
@@ -58,9 +136,9 @@ export interface ScanAssetRowProps {
  * size, hash and upload state. The mobile asset projection carries no device or
  * server paths, and none are displayed.
  */
-export function ScanAssetRow({ asset }: ScanAssetRowProps) {
+export function ScanAssetRow({ asset, content, contentConfirmed = true }: ScanAssetRowProps) {
   const theme = useTheme();
-  const appearance = APPEARANCE[asset.uploadState] ?? UNKNOWN_APPEARANCE;
+  const appearance = appearanceFor(asset, content, contentConfirmed);
 
   const hash =
     typeof asset.sha256 === 'string' && asset.sha256.length >= 12
