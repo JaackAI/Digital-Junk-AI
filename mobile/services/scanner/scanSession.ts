@@ -25,6 +25,38 @@ import {
 /** Bumped only for an incompatible on-disk shape. Stored key carries the same. */
 export const SCAN_SESSION_VERSION = 1;
 
+/**
+ * Per-scan upload consent. Stored in the session (never in global settings) so
+ * a restart can honour exactly what the user agreed to for this scan.
+ */
+export type UploadConsent = 'not_requested' | 'granted' | 'declined';
+
+/** The only content-upload purpose the backend accepts. */
+export type UploadScope = 'content_extraction';
+
+/**
+ * Durable per-asset upload status.
+ *
+ * `uploading` is a write-ahead marker: it is persisted before a ticket is
+ * requested. States in `BLOCKING_UPLOAD_STATES` (see `uploadPlan.ts`) prevent
+ * finalization; everything else is either confirmed or an honest, settled skip.
+ */
+export type UploadAssetState =
+  | 'not_selected'
+  | 'pending'
+  | 'uploading'
+  | 'extracted'
+  | 'no_text'
+  | 'uploaded_expired'
+  | 'verification_failed'
+  | 'extraction_failed'
+  | 'interrupted'
+  | 'unresolved'
+  | 'skipped_unsupported'
+  | 'skipped_size_unknown'
+  | 'skipped_oversize'
+  | 'skipped_unresolved';
+
 /** Maximum assets per ingest request, enforced by the backend. */
 export const MAX_BATCH_SIZE = 500;
 
@@ -41,6 +73,7 @@ export type ScanPhase =
   | 'empty'
   | 'creating_scan'
   | 'registration'
+  | 'uploading'
   | 'waiting_for_reconciliation'
   | 'finalizing'
   | 'cancelling'
@@ -64,6 +97,14 @@ export interface ScanSessionAsset {
   /** LOCAL ONLY, relative to the picked folder. */
   localRelativePath: string;
   batchIndex: number;
+  /** Server id resolved by reconciliation; null until the server is consulted. */
+  serverAssetId: number | null;
+  /** Durable upload lifecycle state (see `UploadAssetState`). */
+  uploadState: UploadAssetState;
+  /** Machine-readable explanation of the current upload state; never a path. */
+  uploadReason: string | null;
+  /** Persisted so a restart cannot reset the bounded retry budget. */
+  uploadAttempts: number;
 }
 
 export interface ScanSessionBatch {
@@ -115,6 +156,12 @@ export interface ScanSession {
   backendFilesFailed: number | null;
   /** A cancellation was requested but not necessarily confirmed yet. */
   cancelRequested: boolean;
+  /** Per-scan content-upload consent; defaults to not requested. */
+  uploadConsent: UploadConsent;
+  /** When consent was granted/declined; null when never asked. */
+  uploadConsentAtMs: number | null;
+  /** What the consent covers; null unless consent was granted. */
+  uploadScope: UploadScope | null;
   assets: ScanSessionAsset[];
   batches: ScanSessionBatch[];
   localFailures: LocalDiscoveryFailure[];
@@ -164,6 +211,7 @@ const RESUMABLE_PHASES: ReadonlySet<ScanPhase> = new Set([
   'discovered',
   'creating_scan',
   'registration',
+  'uploading',
   'waiting_for_reconciliation',
   'finalizing',
   'cancelling',
@@ -187,6 +235,7 @@ export function isActivePhase(phase: ScanPhase): boolean {
     phase === 'discovered' ||
     phase === 'creating_scan' ||
     phase === 'registration' ||
+    phase === 'uploading' ||
     phase === 'waiting_for_reconciliation' ||
     phase === 'finalizing'
   );
@@ -246,6 +295,10 @@ export function buildScanSession(input: BuildSessionInput): ScanSession {
     localUri: asset.local.uri,
     localRelativePath: asset.local.relativePath,
     batchIndex: Math.floor(index / batchSize),
+    serverAssetId: null,
+    uploadState: 'not_selected',
+    uploadReason: null,
+    uploadAttempts: 0,
   }));
 
   return {
@@ -262,6 +315,9 @@ export function buildScanSession(input: BuildSessionInput): ScanSession {
     backendFilesIngested: null,
     backendFilesFailed: null,
     cancelRequested: false,
+    uploadConsent: 'not_requested',
+    uploadConsentAtMs: null,
+    uploadScope: null,
     assets,
     batches: buildBatches(assets, batchSize),
     localFailures: input.discovery.failures.map((failure) => ({ ...failure })),
@@ -371,6 +427,7 @@ const PHASES: ReadonlySet<string> = new Set<ScanPhase>([
   'empty',
   'creating_scan',
   'registration',
+  'uploading',
   'waiting_for_reconciliation',
   'finalizing',
   'cancelling',
@@ -395,6 +452,31 @@ const BATCH_STATES: ReadonlySet<string> = new Set<BatchState>([
   'pending',
   'sent',
   'confirmed',
+]);
+
+const UPLOAD_CONSENTS: ReadonlySet<string> = new Set<UploadConsent>([
+  'not_requested',
+  'granted',
+  'declined',
+]);
+
+const UPLOAD_SCOPES: ReadonlySet<string> = new Set<UploadScope>(['content_extraction']);
+
+const UPLOAD_STATES: ReadonlySet<string> = new Set<UploadAssetState>([
+  'not_selected',
+  'pending',
+  'uploading',
+  'extracted',
+  'no_text',
+  'uploaded_expired',
+  'verification_failed',
+  'extraction_failed',
+  'interrupted',
+  'unresolved',
+  'skipped_unsupported',
+  'skipped_size_unknown',
+  'skipped_oversize',
+  'skipped_unresolved',
 ]);
 
 function parseFailure(value: unknown): LocalDiscoveryFailure | null {
@@ -480,12 +562,34 @@ function parseAsset(value: unknown): ScanSessionAsset | null {
   if (!isFiniteNonNegativeInteger(batchIndex)) {
     return null;
   }
+  // Additive upload fields: absent in Stage 5 records, defaulted here so those
+  // sessions still load. A present but invalid value rejects the whole record.
+  const uploadState = value.uploadState === undefined ? 'not_selected' : value.uploadState;
+  if (typeof uploadState !== 'string' || !UPLOAD_STATES.has(uploadState)) {
+    return null;
+  }
+  const uploadReason = value.uploadReason === undefined ? null : value.uploadReason;
+  if (uploadReason !== null && typeof uploadReason !== 'string') {
+    return null;
+  }
+  const uploadAttempts = value.uploadAttempts === undefined ? 0 : value.uploadAttempts;
+  if (!isFiniteNonNegativeInteger(uploadAttempts)) {
+    return null;
+  }
+  const serverAssetId = value.serverAssetId === undefined ? null : value.serverAssetId;
+  if (serverAssetId !== null && !isFiniteNonNegativeInteger(serverAssetId)) {
+    return null;
+  }
   return {
     clientAssetId,
     metadata,
     localUri,
     localRelativePath,
     batchIndex,
+    serverAssetId,
+    uploadState: uploadState as UploadAssetState,
+    uploadReason,
+    uploadAttempts,
   };
 }
 
@@ -543,6 +647,9 @@ export function parseScanSession(raw: string): ScanSession | null {
     backendFilesIngested,
     backendFilesFailed,
     cancelRequested,
+    uploadConsent,
+    uploadConsentAtMs,
+    uploadScope,
     assets,
     batches,
     localFailures,
@@ -594,6 +701,24 @@ export function parseScanSession(raw: string): ScanSession | null {
   }
   if (typeof cancelRequested !== 'boolean') {
     return null;
+  }
+  // Upload consent is additive: Stage 5 records had none, so absent values are
+  // normalised rather than rejected (metadata-only stays the default).
+  const resolvedConsent =
+    uploadConsent === undefined ? 'not_requested' : uploadConsent;
+  if (typeof resolvedConsent !== 'string' || !UPLOAD_CONSENTS.has(resolvedConsent)) {
+    return null;
+  }
+  const resolvedConsentAt =
+    uploadConsentAtMs === undefined ? null : uploadConsentAtMs;
+  if (resolvedConsentAt !== null && !isFiniteNonNegativeInteger(resolvedConsentAt)) {
+    return null;
+  }
+  const resolvedScope = uploadScope === undefined ? null : uploadScope;
+  if (resolvedScope !== null) {
+    if (typeof resolvedScope !== 'string' || !UPLOAD_SCOPES.has(resolvedScope)) {
+      return null;
+    }
   }
   if (!isFiniteNonNegativeInteger(directoriesVisited) || !isFiniteNonNegativeInteger(hashedFiles)) {
     return null;
@@ -677,6 +802,9 @@ export function parseScanSession(raw: string): ScanSession | null {
     backendFilesIngested: resolvedIngested,
     backendFilesFailed: resolvedFailed,
     cancelRequested,
+    uploadConsent: resolvedConsent as UploadConsent,
+    uploadConsentAtMs: resolvedConsentAt,
+    uploadScope: resolvedScope as UploadScope | null,
     assets: parsedAssets,
     batches: parsedBatches,
     localFailures: parsedFailures,

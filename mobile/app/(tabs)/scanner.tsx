@@ -13,6 +13,7 @@ import { formatBytes, formatNumber } from '@/constants/format';
 import { useScanController, type ScanUiPhase } from '@/hooks/useScanController';
 import { useTheme } from '@/hooks/useTheme';
 import type { ScanSession } from '@/services/scanner/scanSession';
+import { describeUploadState, type UploadSummary } from '@/services/scanner/uploadPlan';
 
 const PHASE_LABEL: Record<ScanUiPhase, string> = {
   idle: 'READY',
@@ -87,11 +88,41 @@ function describePhase(session: ScanSession | null, phase: ScanUiPhase): string 
   }
 }
 
+/** Per-state upload counts, shown only when there is something to report. */
+function UploadBreakdown({ uploads }: { uploads: UploadSummary }) {
+  const theme = useTheme();
+  const rows: { label: string; value: number }[] = [
+    { label: describeUploadState('verification_failed'), value: uploads.verificationFailed },
+    { label: describeUploadState('extraction_failed'), value: uploads.extractionFailed },
+    { label: describeUploadState('uploaded_expired'), value: uploads.expired },
+    { label: describeUploadState('interrupted'), value: uploads.interrupted },
+    { label: describeUploadState('skipped_unsupported'), value: uploads.skipped },
+  ].filter((row) => row.value > 0);
+
+  if (rows.length === 0) {
+    return null;
+  }
+
+  return (
+    <View style={styles.breakdown}>
+      {rows.map((row) => (
+        <Text
+          key={row.label}
+          style={[theme.typography.caption, { color: theme.colors.textMuted }]}
+        >
+          {row.label}: {formatNumber(row.value)}
+        </Text>
+      ))}
+    </View>
+  );
+}
+
 export default function ScannerScreen() {
   const theme = useTheme();
   const scan = useScanController();
   const session = scan.session;
   const summary = scan.summary;
+  const uploads = scan.uploads;
 
   const backendTotalBytes = session
     ? session.assets.reduce((total, asset) => total + asset.metadata.sizeBytes, 0)
@@ -124,7 +155,7 @@ export default function ScannerScreen() {
             <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
               The system folder picker grants read access to one folder. Files are hashed on this
               device and only names, sizes and hashes are registered with the backend. File
-              contents are never uploaded in this stage.
+              contents are uploaded only if you explicitly allow it for this scan.
             </Text>
 
             <View style={styles.buttonRow}>
@@ -215,6 +246,69 @@ export default function ScannerScreen() {
             ) : null}
           </Card>
 
+          {session && session.assets.length > 0 ? (
+            <Card
+              title="Content upload"
+              subtitle="Optional. Metadata-only scans still work."
+            >
+              {session.uploadConsent === 'not_requested' ? (
+                <>
+                  <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
+                    Allow this scan to upload the contents of supported files (text, PDF, DOCX,
+                    CSV, XLSX) so the backend can extract text. Files that are not selected stay
+                    metadata-only.
+                  </Text>
+                  <View style={styles.buttonRow}>
+                    <AppButton
+                      label="Allow for this scan"
+                      icon="cloud-upload-outline"
+                      disabled={scan.busy}
+                      onPress={scan.allowContentUpload}
+                      testID="scanner-allow-upload"
+                    />
+                    <AppButton
+                      label="Keep metadata only"
+                      icon="shield-check-outline"
+                      variant="secondary"
+                      disabled={scan.busy}
+                      onPress={scan.declineContentUpload}
+                      testID="scanner-decline-upload"
+                    />
+                  </View>
+                </>
+              ) : session.uploadConsent === 'declined' ? (
+                <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                  Content upload was declined for this scan. Only metadata has been sent.
+                </Text>
+              ) : (
+                <Text style={[theme.typography.caption, { color: theme.colors.textMuted }]}>
+                  Content upload is allowed for this scan. Text is reported only when the
+                  backend confirms it; failures and expired content are shown as such.
+                </Text>
+              )}
+            </Card>
+          ) : null}
+
+          {session && uploads && uploads.selected + uploads.unresolved > 0 ? (
+            <Card title="Text extraction" subtitle="Reported by the backend">
+              <StatGrid>
+                <StatCard label="Extracted" value={formatNumber(uploads.extracted)} caption="Text available" />
+                <StatCard label="No text" value={formatNumber(uploads.noText)} caption="Verified empty" />
+                <StatCard
+                  label="Rejected"
+                  value={formatNumber(uploads.verificationFailed)}
+                  caption="Failed verification"
+                />
+                <StatCard
+                  label="Unconfirmed"
+                  value={formatNumber(uploads.unresolved + uploads.interrupted)}
+                  caption="Retry or exclude"
+                />
+              </StatGrid>
+              <UploadBreakdown uploads={uploads} />
+            </Card>
+          ) : null}
+
           {session && summary ? (
             <>
               <SectionHeader title="This device" subtitle="Discovery and hashing results" />
@@ -297,6 +391,37 @@ export default function ScannerScreen() {
                 </>
               ) : null}
 
+              {scan.uploadBlocked ? (
+                <Card title="Uploads not confirmed" subtitle="Finalization is paused">
+                  <Text
+                    style={[
+                      theme.typography.caption,
+                      { color: theme.colors.textSecondary, marginBottom: 12 },
+                    ]}
+                  >
+                    Some files could not be confirmed by the server. Retry, or finish without
+                    them — they will stay metadata-only and are never reported as extracted.
+                  </Text>
+                  <View style={styles.buttonRow}>
+                    <AppButton
+                      label="Retry uploads"
+                      icon="refresh"
+                      variant="secondary"
+                      disabled={scan.busy}
+                      onPress={scan.retry}
+                      testID="scanner-retry-uploads"
+                    />
+                    <AppButton
+                      label="Finish without these files"
+                      icon="check-circle-outline"
+                      disabled={scan.busy}
+                      onPress={scan.finishWithoutUnresolved}
+                      testID="scanner-finish-without"
+                    />
+                  </View>
+                </Card>
+              ) : null}
+
               {scan.canResume ? (
                 <Card>
                   <Text
@@ -344,5 +469,9 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 10,
     marginTop: 16,
+  },
+  breakdown: {
+    marginTop: 12,
+    gap: 4,
   },
 });

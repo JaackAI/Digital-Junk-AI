@@ -117,6 +117,24 @@ export interface ScanSessionStoreLike {
   clear(): Promise<void>;
 }
 
+/**
+ * Optional content-upload pass, injected so the controller stays native-free.
+ * It runs after every metadata batch is confirmed and before finalization.
+ * Returning `blockFinalize: true` keeps the session open (e.g. unresolved
+ * uploads) so the backend is never told the scan is finished.
+ */
+export interface ContentUploadOutcome {
+  session: ScanSession;
+  blockFinalize: boolean;
+}
+
+export interface ContentUploader {
+  run(
+    session: ScanSession,
+    options: { isCancelled: () => boolean }
+  ): Promise<ContentUploadOutcome>;
+}
+
 export interface ScanControllerDeps {
   api: ScanApi;
   discovery: ScanDiscovery;
@@ -131,6 +149,8 @@ export interface ScanControllerDeps {
   batchSize?: number;
   /** Attempts per batch before parking the session as waiting. Default 2. */
   maxBatchAttempts?: number;
+  /** Optional content-upload pass between registration and finalization. */
+  contentUploader?: ContentUploader;
   onUpdate?: (session: ScanSession) => void;
 }
 
@@ -350,6 +370,37 @@ export class ScanController {
     session = registered.session;
     if (registered.stop) {
       return session;
+    }
+
+    if (this.cancelRequested) {
+      return this.performCancel(session);
+    }
+
+    // Content upload is explicit opt-in; the uploader itself preserves
+    // metadata-only when consent was not granted.
+    if (this.deps.contentUploader) {
+      let outcome: ContentUploadOutcome;
+      try {
+        outcome = await this.deps.contentUploader.run(session, {
+          isCancelled: () => this.cancelRequested,
+        });
+      } catch (error) {
+        // A persistence failure inside the uploader is fatal for this run:
+        // never finalize on top of an unsaved upload state.
+        return await this.finishWithError(
+          session,
+          'upload_failed',
+          this.failureMessage(error)
+        );
+      }
+      session = outcome.session;
+      this.current = session;
+      if (outcome.blockFinalize) {
+        return session;
+      }
+      if (this.cancelRequested) {
+        return this.performCancel(session);
+      }
     }
 
     return this.finalize(session);

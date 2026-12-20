@@ -4,6 +4,8 @@ import assert from 'node:assert/strict';
 import {
   ScanController,
   type ClassifiedError,
+  type ContentUploader,
+  type ContentUploadOutcome,
   type DiscoveryOutcome,
   type PickOutcome,
   type ScanApi,
@@ -1073,4 +1075,142 @@ test('no API request or stored error leaks a URI or filesystem path', async () =
   assert.doesNotMatch(JSON.stringify(result.session?.error ?? {}), /content:\/\//);
   // The stored session legitimately holds local references; that is local only.
   assert.match(JSON.stringify(store.peek()), /content:\/\//);
+});
+/* -------------------------------------------------------------------------- */
+/* Content upload integration (Stage 6)                                       */
+/* -------------------------------------------------------------------------- */
+
+/** Records when the uploader ran relative to registration and finalization. */
+class RecordingUploader implements ContentUploader {
+  order: string[] = [];
+  outcome: (session: ScanSession) => Promise<ContentUploadOutcome>;
+  throwOnRun: Error | null;
+  seenConsent: string | null = null;
+
+  constructor(
+    outcome: (session: ScanSession) => Promise<ContentUploadOutcome>,
+    throwOnRun: Error | null = null
+  ) {
+    this.outcome = outcome;
+    this.throwOnRun = throwOnRun;
+  }
+
+  async run(session: ScanSession): Promise<ContentUploadOutcome> {
+    this.order.push('upload');
+    this.seenConsent = session.uploadConsent;
+    if (this.throwOnRun) {
+      throw this.throwOnRun;
+    }
+    return this.outcome(session);
+  }
+}
+
+/** Wraps ingest/finalize so the shared order list captures their timing. */
+function orderedApi(order: string[]): FakeApi {
+  return new FakeApi({
+    ingest: async (scanId, ids) => {
+      order.push('ingest');
+      return {
+        scanId,
+        inserted: ids.length,
+        duplicatesIgnored: 0,
+        filesFound: ids.length,
+        filesIngested: ids.length,
+        filesFailed: 0,
+        totalSizeBytes: 0,
+      };
+    },
+    finalize: async () => {
+      order.push('finalize');
+      return fakeScan(11, 'completed', { found: 2, ingested: 2 });
+    },
+  });
+}
+
+function uploadDeps(
+  api: FakeApi,
+  uploader: ContentUploader
+): { deps: ScanControllerDeps } {
+  const discovery = new FakeDiscovery(
+    { status: 'picked', directory: {} },
+    { status: 'completed', result: discoveryResult(2) }
+  );
+  const { deps } = makeDeps(api, discovery);
+  return { deps: { ...deps, contentUploader: uploader } };
+}
+
+test('the upload pass runs after batch registration and before finalize', async () => {
+  const order: string[] = [];
+  const api = orderedApi(order);
+  const uploader = new RecordingUploader(async (session) => {
+    order.push('upload');
+    return { session, blockFinalize: false };
+  });
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+  const result = await controller.start();
+  assert.deepEqual(order, ['ingest', 'upload', 'finalize']);
+  assert.equal(api.finalizeCalls, 1);
+  assert.equal(result.session?.status, 'completed');
+});
+
+test('blockFinalize keeps the scan open and never finalizes', async () => {
+  const order: string[] = [];
+  const api = orderedApi(order);
+  const uploader = new RecordingUploader(async (session) => ({
+    session: { ...session, status: 'uploading' },
+    blockFinalize: true,
+  }));
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+  const result = await controller.start();
+  assert.equal(api.finalizeCalls, 0, 'finalize never called');
+  assert.equal(order.includes('finalize'), false);
+  assert.equal(result.session?.status, 'uploading');
+});
+
+test('declined consent preserves metadata-only and still finalizes', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => {
+    // Simulate the real uploader's declined path: assets stay untouched.
+    const unchanged = session.assets.map((asset) => ({
+      ...asset,
+      uploadState: 'not_selected' as const,
+    }));
+    return { session: { ...session, assets: unchanged }, blockFinalize: false };
+  });
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+  const result = await controller.start();
+  assert.equal(api.finalizeCalls, 1);
+  assert.equal(result.session?.status, 'completed');
+  assert.equal(result.session?.assets.every((asset) => asset.uploadState === 'not_selected'), true);
+});
+
+test('an uploader that throws fails the scan honestly and never finalizes', async () => {
+  const order: string[] = [];
+  const api = orderedApi(order);
+  const uploader = new RecordingUploader(
+    async (session) => ({ session, blockFinalize: false }),
+    new Error('could not save upload state')
+  );
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+  const result = await controller.start();
+  assert.equal(api.finalizeCalls, 0, 'finalize never called on upload failure');
+  assert.equal(result.session?.status, 'failed');
+  assert.equal(result.session?.error?.code, 'upload_failed');
+});
+
+test('the uploader receives the scan session with its consent decision', async () => {
+  const api = orderedApi([]);
+  const uploader = new RecordingUploader(async (session) => ({
+    session,
+    blockFinalize: false,
+  }));
+  const { deps } = uploadDeps(api, uploader);
+  const controller = new ScanController(deps);
+  await controller.start();
+  // Default session consent is `not_requested`; the uploader sees that verbatim.
+  assert.equal(uploader.seenConsent, 'not_requested');
 });

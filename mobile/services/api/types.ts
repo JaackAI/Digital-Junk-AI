@@ -306,6 +306,37 @@ export interface MobileAssetBatchResult {
   totalSizeBytes: number;
 }
 
+/**
+ * `UploadTicketRequest`. The only accepted purpose is `content_extraction`,
+ * which is why content upload is always explicit opt-in.
+ */
+export interface IssueUploadTicketRequest {
+  purpose: 'content_extraction';
+}
+
+/** `UploadTicketResponse`. Short-lived and single-use; never persisted. */
+export interface MobileUploadTicket {
+  ticket: string;
+  scanId: number;
+  assetId: number;
+  purpose: string;
+  expiresAt: ApiTimestamp;
+}
+
+/**
+ * `UploadResponse`. `extractionStatus` is the server's own verdict; the mobile
+ * client never upgrades it (and the response exposes no per-file OCR method).
+ */
+export interface MobileUploadResponse {
+  scanId: number;
+  assetId: number;
+  uploadState: string;
+  hashSource: string;
+  extractionStatus: string;
+  characterCount: number;
+  wordCount: number;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Query parameter types (validated by `api/security/mobile_query.py`)         */
 /* -------------------------------------------------------------------------- */

@@ -26,6 +26,7 @@ import type {
   MobileDuplicateListResponse,
   MobileScan,
   MobileScanListResponse,
+  MobileUploadTicket,
 } from './types';
 
 type QueryValue = string | number | boolean | undefined | null;
@@ -220,6 +221,30 @@ export class MobileApi {
   deleteScan(scanId: number, options?: RequestOptions): Promise<{ deleted: boolean }> {
     return this.client.delete<{ deleted: boolean }>(
       `/api/mobile/scans/${encodeURIComponent(scanId)}`,
+      options
+    );
+  }
+
+  /* ---------------------------------------------------------------------- */
+  /* Upload ticket (Stage 6)                                                */
+  /* ---------------------------------------------------------------------- */
+
+  /**
+   * `POST /api/mobile/scans/{scanId}/assets/{assetId}/upload-ticket`.
+   *
+   * The returned ticket authorises exactly one body upload of that asset. It is
+   * short-lived, single-use, and held only in memory by the caller; it is never
+   * written to the persisted session or to logs. Issuance requires the scan to
+   * be `ingesting` and the asset to be `metadata_only`.
+   */
+  issueUploadTicket(
+    scanId: number,
+    assetId: number,
+    options?: RequestOptions
+  ): Promise<MobileUploadTicket> {
+    return this.client.post<MobileUploadTicket>(
+      `/api/mobile/scans/${encodeURIComponent(scanId)}/assets/${encodeURIComponent(assetId)}/upload-ticket`,
+      { purpose: 'content_extraction' },
       options
     );
   }

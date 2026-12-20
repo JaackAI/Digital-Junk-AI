@@ -18,16 +18,27 @@ import { Platform } from 'react-native';
 import { ApiError } from '@/services/api/client';
 import type { MobileApi } from '@/services/api/mobileApi';
 import type { MobileScan } from '@/services/api/types';
+import { readToken } from '@/services/auth/tokenStorage';
 import { discoverFolderFiles, pickScanFolder } from '@/services/scanner/deviceFiles';
 import {
   ScanController,
   summarizeSession,
   type ClassifiedError,
+  type ContentUploader,
   type ControllerSummary,
   type ScanApi,
   type ScanDiscovery,
   type ScanSessionStoreLike,
 } from '@/services/scanner/scanController';
+import {
+  canFinalizeWithUploads,
+  hasUploadConsent,
+  markBlockingAssetsSkipped,
+  summarizeUploads,
+  type UploadSummary,
+} from '@/services/scanner/uploadPlan';
+import { UploadController, type UploadApiClient } from '@/services/scanner/uploadController';
+import { uploadFileBytes } from '@/services/scanner/uploadTransport';
 import type { ScanLimits, ScanSession } from '@/services/scanner/scanSession';
 import { createScanSessionStore } from '@/services/scanner/scanSessionStore';
 import { useMobileApi } from './useMobileApi';
@@ -150,6 +161,12 @@ export interface UseScanControllerResult {
   busy: boolean;
   notice: string | null;
   summary: ControllerSummary | null;
+  /** Upload counts derived from the session; null when there is no session. */
+  uploads: UploadSummary | null;
+  /** True when the user has granted content-upload consent for this scan. */
+  uploadConsentGiven: boolean;
+  /** True when an asset blocks finalization (pending, uploading, unresolved). */
+  uploadBlocked: boolean;
   hydrated: boolean;
   enabled: boolean;
   start: () => Promise<void>;
@@ -157,6 +174,12 @@ export interface UseScanControllerResult {
   resume: () => Promise<void>;
   retry: () => Promise<void>;
   dismiss: () => Promise<void>;
+  /** Record explicit per-scan consent and continue with content upload. */
+  allowContentUpload: () => Promise<void>;
+  /** Record explicit per-scan refusal; the scan stays metadata-only. */
+  declineContentUpload: () => Promise<void>;
+  /** Accept that unresolved files stay metadata-only so finalization can run. */
+  finishWithoutUnresolved: () => Promise<void>;
   /** True when a resumable session is waiting to be continued. */
   canResume: boolean;
 }
@@ -189,6 +212,7 @@ function uiPhaseFor(session: ScanSession | null, busy: boolean): ScanUiPhase {
     case 'discovered':
     case 'creating_scan':
     case 'registration':
+    case 'uploading':
     case 'finalizing':
     case 'cancelling':
       return busy ? 'running' : 'interrupted';
@@ -198,12 +222,58 @@ function uiPhaseFor(session: ScanSession | null, busy: boolean): ScanUiPhase {
   }
 }
 
+/** Adapter from `MobileApi` to the uploader's narrow client contract. */
+function toUploadApi(api: MobileApi): UploadApiClient {
+  return {
+    issueUploadTicket: (scanId, assetId) => api.issueUploadTicket(scanId, assetId),
+    listAssets: (scanId) => api.listAssets(scanId),
+    getAsset: (scanId, assetId) => api.getAsset(scanId, assetId),
+  };
+}
+
+/**
+ * Build the upload pass and its `ContentUploader` facade for one controller.
+ * Credentials are read per attempt so a rotated token is picked up, and the
+ * token/ticket never enter React state or the persisted session.
+ */
+function buildContentUploader(
+  api: MobileApi,
+  store: ScanSessionStoreLike,
+  limits: ScanLimits,
+  baseUrl: string,
+  onUpdate: (session: ScanSession) => void
+): { controller: UploadController; uploader: ContentUploader } {
+  const controller = new UploadController({
+    api: toUploadApi(api),
+    transport: { upload: uploadFileBytes },
+    getCredentials: async () => {
+      const token = await readToken();
+      return token ? { baseUrl, token } : null;
+    },
+    save: (session) => store.save(session),
+    now: () => Date.now(),
+    maxBytesPerFile: limits.maxBytesPerFile,
+    onUpdate,
+  });
+  return {
+    controller,
+    uploader: {
+      async run(session, options) {
+        const next = await controller.run(session, { isCancelled: options.isCancelled });
+        return { session: next, blockFinalize: !canFinalizeWithUploads(next) };
+      },
+    },
+  };
+}
+
 export function useScanController(): UseScanControllerResult {
-  const { hydrated, enabled, getApi } = useMobileApi();
+  const { hydrated, enabled, baseUrl, getApi } = useMobileApi();
   const storeRef = useRef<ScanSessionStoreLike | null>(null);
   if (storeRef.current === null) {
     storeRef.current = createScanSessionStore();
   }
+
+  const uploaderRef = useRef<UploadController | null>(null);
 
   const controllerRef = useRef<ScanController | null>(null);
   const [session, setSession] = useState<ScanSession | null>(null);
@@ -239,6 +309,9 @@ export function useScanController(): UseScanControllerResult {
       if (!api || !store) {
         throw new Error('Backend is not configured.');
       }
+      const uploader = buildContentUploader(api, store, limits, baseUrl, (next) =>
+        setSession(next)
+      );
       const controller = new ScanController({
         api: toScanApi(api),
         discovery,
@@ -250,12 +323,14 @@ export function useScanController(): UseScanControllerResult {
         appVersion: appVersion(),
         deviceLabel: null,
         limits,
+        contentUploader: uploader.uploader,
         onUpdate: (next) => setSession(next),
       });
       controllerRef.current = controller;
+      uploaderRef.current = uploader.controller;
       return controller;
     },
-    [getApi]
+    [getApi, baseUrl]
   );
 
   const resolveLimits = useCallback(async (): Promise<ScanLimits> => {
@@ -347,8 +422,97 @@ export function useScanController(): UseScanControllerResult {
     }
   }, [busy, resolveLimits, buildController, session]);
 
+  /**
+   * Grant content-upload consent for the current scan and continue. Consent is
+   * written into the session before the upload pass runs, so a restart honours
+   * exactly this decision.
+   */
+  const allowContentUpload = useCallback(async () => {
+    if (busy) {
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const limits = await resolveLimits();
+      const controller = await buildController(limits);
+      const uploader = uploaderRef.current;
+      if (!session || !uploader) {
+        return;
+      }
+      const consented = await uploader.setConsent(session, 'granted');
+      setSession(consented);
+      controller.setSession(consented);
+      const next = await controller.resume();
+      setSession(next);
+    } catch (error) {
+      setNotice(classifyApiError(error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, resolveLimits, buildController, session]);
+
+  /**
+   * Decline content upload for the current scan. The session is durably marked
+   * metadata-only before finalization proceeds; no ticket is ever requested.
+   */
+  const declineContentUpload = useCallback(async () => {
+    if (busy) {
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const limits = await resolveLimits();
+      const controller = await buildController(limits);
+      const uploader = uploaderRef.current;
+      if (!session || !uploader) {
+        return;
+      }
+      const declined = await uploader.setConsent(session, 'declined');
+      setSession(declined);
+      controller.setSession(declined);
+      const next = await controller.resume();
+      setSession(next);
+    } catch (error) {
+      setNotice(classifyApiError(error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, resolveLimits, buildController, session]);
+
+  /**
+   * Explicitly accept that unresolved files stay metadata-only. This is the only
+   * way to finalize past an upload that could not be confirmed.
+   */
+  const finishWithoutUnresolved = useCallback(async () => {
+    if (busy) {
+      return;
+    }
+    const controller = controllerRef.current;
+    const store = storeRef.current;
+    if (!session || !controller || !store) {
+      return;
+    }
+    setBusy(true);
+    setNotice(null);
+    try {
+      const cleared = markBlockingAssetsSkipped(session);
+      await store.save({ ...cleared, updatedAtMs: Date.now() });
+      setSession(cleared);
+      controller.setSession(cleared);
+      const next = await controller.retry();
+      setSession(next);
+    } catch (error) {
+      setNotice(classifyApiError(error).message);
+    } finally {
+      setBusy(false);
+    }
+  }, [busy, session]);
+
   const dismiss = useCallback(async () => {
     controllerRef.current = null;
+    uploaderRef.current = null;
     const store = storeRef.current;
     if (store) {
       await store.clear();
@@ -367,8 +531,13 @@ export function useScanController(): UseScanControllerResult {
       session.status === 'auth_required' ||
       session.status === 'creating_scan' ||
       session.status === 'registration' ||
+      session.status === 'uploading' ||
       session.status === 'finalizing' ||
       session.status === 'cancelling');
+
+  const uploads = session ? summarizeUploads(session) : null;
+  const uploadConsentGiven = session !== null && hasUploadConsent(session);
+  const uploadBlocked = session !== null && !canFinalizeWithUploads(session);
 
   return {
     session,
@@ -376,6 +545,9 @@ export function useScanController(): UseScanControllerResult {
     busy,
     notice,
     summary: summarizeSession(session),
+    uploads,
+    uploadConsentGiven,
+    uploadBlocked,
     hydrated,
     enabled,
     start,
@@ -383,6 +555,9 @@ export function useScanController(): UseScanControllerResult {
     resume,
     retry,
     dismiss,
+    allowContentUpload,
+    declineContentUpload,
+    finishWithoutUnresolved,
     canResume,
   };
 }
